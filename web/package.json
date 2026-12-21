@@ -1,0 +1,24 @@
+{
+  "name": "stickerboard",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "astro dev",
+    "check": "astro check",
+    "test": "node --test src/demo/scene.test.ts",
+    "build": "astro build"
+  },
+  "dependencies": {
+    "@astrojs/solid-js": "^7.1.6",
+    "astro": "^6.4.8",
+    "motion": "^12.43.0",
+    "solid-js": "^1.9.21"
+  },
+  "devDependencies": {
+    "@astrojs/check": "^0.9.12",
+    "@types/node": "^26.6.12",
+    "prettier": "^3.10.3",
+    "typescript": "^5.9.3",
+    "wrangler": "^4.176.1"
+  }
+}

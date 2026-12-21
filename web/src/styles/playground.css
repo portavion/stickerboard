@@ -1,0 +1,256 @@
+.chat {
+  grid-column: 2;
+  grid-row: 1/4;
+  position: relative;
+  justify-self: center;
+  width: min(100%, 390px);
+  border-radius: 34px;
+  background: var(--surface);
+  box-shadow:
+    0 0 0 1px var(--line),
+    0 20px 50px -18px #13194d40;
+}
+.hero button {
+  display: grid;
+  place-items: center;
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0;
+  cursor: pointer;
+  background: none;
+  border: 0;
+  border-radius: 16px;
+  color: inherit;
+  font: inherit;
+  touch-action: manipulation;
+}
+.conversation {
+  padding: 22px 18px 14px;
+  text-align: left;
+}
+.bubble {
+  display: inline-block;
+  padding: 9px 16px;
+  border-radius: 22px 22px 22px 5px;
+  background: var(--surface-low);
+}
+.slot {
+  height: 112px;
+  width: 112px;
+  margin: -8px 0 6px auto;
+}
+.slot button,
+.cutout,
+.cutout img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+.composer {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 4px 14px;
+  border: 1px solid var(--line);
+  border-radius: 30px;
+  color: var(--muted);
+  font-size: 15px;
+}
+.composer span {
+  font-size: 22px;
+}
+.composer span:last-child {
+  margin-left: auto;
+}
+.board {
+  background: var(--keyboard);
+  border-radius: 0 0 34px 34px;
+  padding: 8px 12px 16px;
+  container-type: inline-size;
+}
+.board:focus {
+  outline: none;
+}
+.toolbar,
+.keys > div {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 6px;
+}
+.toolbar {
+  margin-bottom: 6px;
+  color: var(--muted);
+}
+.toolbar .abc,
+.toolbar button[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--on-accent-soft);
+  border-radius: 40px;
+}
+.toolbar .abc {
+  margin-right: auto;
+  font: bold 16px Bricolage;
+  padding: 0 16px;
+}
+.grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  grid-auto-rows: 23cqw;
+  min-height: 69cqw;
+  justify-items: center;
+}
+.grid button {
+  width: 23cqw;
+  height: 23cqw;
+}
+.grid > span {
+  grid-column: 1/-1;
+  color: var(--muted);
+  font-size: 15px;
+  padding-top: 24px;
+}
+.cutout {
+  position: relative;
+  pointer-events: none;
+}
+.flight {
+  position: absolute;
+  z-index: 3;
+}
+.fold {
+  display: none;
+  position: absolute;
+  inset: 0;
+  mask: var(--art) center/contain no-repeat;
+  background: var(--art) center/contain no-repeat;
+  transform: scaleX(-1);
+  filter: grayscale(1) brightness(1.7);
+  opacity: 0.94;
+}
+.curl .fold {
+  display: block;
+  animation: fold 0.12s both;
+}
+@keyframes fold {
+  from {
+    clip-path: polygon(0 100%, 0 100%, 0 100%);
+  }
+  to {
+    clip-path: polygon(0 36%, 64% 100%, 0 100%);
+  }
+}
+.switching .picker {
+  display: none;
+}
+.keys:not([hidden]),
+.switching .keys {
+  display: grid;
+  grid-template-rows: 44px repeat(4, 1fr);
+  gap: 7px;
+  height: calc(50px + 69cqw);
+}
+.keys button {
+  justify-self: center;
+  padding: 0 18px;
+  border-radius: 32px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font: bold 16px Bricolage;
+}
+.keys > div {
+  gap: 1cqw;
+}
+.keys span {
+  display: grid;
+  place-items: center;
+  background: var(--surface);
+  width: 9cqw;
+  height: 100%;
+  border-radius: 8px;
+  font-size: 4cqw;
+}
+.keys .wide {
+  width: 14cqw;
+}
+.keys .space {
+  width: 44%;
+}
+.loose {
+  position: absolute;
+  aspect-ratio: 1;
+}
+.corgi {
+  width: 122px;
+  left: 34%;
+  top: 9%;
+  transform: rotate(-14deg);
+}
+.duck {
+  width: 112px;
+  right: -2%;
+  top: 4%;
+  transform: rotate(18deg);
+}
+.croissant {
+  width: 120px;
+  left: 38%;
+  bottom: 8%;
+  transform: rotate(13deg);
+}
+.empty .cutout {
+  visibility: hidden;
+}
+.empty:before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: var(--outline);
+  opacity: 0.2;
+  mask: var(--art) center/contain no-repeat;
+}
+.sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+@media (max-width: 980px) {
+  .chat {
+    width: min(96%, 380px);
+  }
+  .corgi,
+  .duck,
+  .croissant {
+    width: 16%;
+  }
+  .corgi {
+    top: 12px;
+    left: 0;
+  }
+  .duck {
+    top: 12px;
+    right: 0;
+  }
+  .croissant {
+    bottom: 22px;
+    left: 0;
+  }
+  .conversation {
+    padding: 14px;
+  }
+  .slot {
+    width: 84px;
+    height: 84px;
+    margin-top: -16px;
+  }
+}
+.cutout {
+  min-width: 0;
+  min-height: 0;
+}
+.switching .keys {
+  pointer-events: none;
+}

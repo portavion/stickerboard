@@ -1,0 +1,21 @@
+---
+import "../styles/theme.css"
+import "../styles/global.css"
+interface Props { title: string }
+---
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" href="/favicon.svg" />
+    <link rel="preload" href="/fonts/bricolage-grotesque.ttf" as="font" type="font/ttf" crossorigin />
+    <title>{Astro.props.title}</title>
+  </head>
+  <body>
+    <slot />
+    <footer>
+      Made for Android · <a href="/privacy/">Privacy</a> · <a href="/terms/">Terms</a> · <a href="mailto:portalier.g@gmail.com">Contact</a>
+    </footer>
+  </body>
+</html>

@@ -1,0 +1,178 @@
+@font-face {
+  font-family: Bricolage;
+  src: url("/fonts/bricolage-grotesque.ttf") format("truetype");
+  font-weight: 200 800;
+  font-display: swap;
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  min-height: 100svh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  color: var(--ink);
+  font:
+    17px/1.5 system-ui,
+    -apple-system,
+    "Segoe UI",
+    sans-serif;
+}
+a {
+  color: var(--accent);
+  text-underline-offset: 0.2em;
+}
+:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 3px;
+}
+h1,
+h2,
+.wordmark,
+.cta {
+  font-family: Bricolage, sans-serif;
+  font-weight: 800;
+  letter-spacing: -0.01em;
+  line-height: 1.02;
+}
+.wordmark {
+  display: inline-block;
+  font-size: 2rem;
+  color: var(--wordmark-fill);
+  letter-spacing: -0.02em;
+  -webkit-text-stroke: 0.26em var(--wordmark-outline);
+  paint-order: stroke fill;
+  filter: drop-shadow(0 0.065em 0.091em #0005);
+  text-decoration: none;
+  padding: 0.25em 0;
+}
+.hero {
+  position: relative;
+  margin: auto;
+  width: min(1080px, 86%);
+  display: grid;
+  grid-template-columns: 52% 48%;
+  grid-template-rows: 1fr auto 1fr;
+  align-items: center;
+  padding: 80px 0;
+}
+.intro {
+  grid-row: 2;
+}
+.intro h1 {
+  font-size: clamp(2.5rem, 5.6vw, 4.75rem);
+  margin: 0.55em 0 0.3em;
+  font-stretch: 94%;
+  font-variation-settings: "wdth" 94;
+}
+.intro p {
+  max-width: 24em;
+  font-size: clamp(17px, 1.5vw, 19px);
+  color: var(--muted);
+  margin: 0;
+}
+.cta {
+  grid-row: 3;
+  align-self: start;
+  justify-self: start;
+  margin-top: 30px;
+  background: var(--accent);
+  color: var(--on-accent);
+  padding: 17px 26px;
+  border-radius: 99px;
+  text-decoration: none;
+}
+.cta:hover {
+  box-shadow: 0 4px 0 var(--accent-soft);
+}
+footer {
+  text-align: center;
+  color: var(--muted);
+  font-size: 14px;
+  padding: 12px 0 24px;
+}
+footer a {
+  color: inherit;
+  display: inline-block;
+  padding: 12px 3px;
+  text-decoration: none;
+}
+footer a:hover {
+  text-decoration: underline;
+}
+.legal,
+.missing {
+  margin: auto;
+  width: min(40rem, 88%);
+  padding: 60px 0;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.legal h1 {
+  font-size: clamp(2rem, 6vw, 3rem);
+  margin: 1em 0 0.3em;
+}
+.legal h2 {
+  margin: 1.6em 0 0.45em;
+  font-weight: 700;
+}
+.legal p {
+  margin: 0.65em 0;
+}
+.legal section {
+  background: var(--accent-soft);
+  color: var(--on-accent-soft);
+  padding: 24px;
+  border-radius: 22px;
+  margin-top: 32px;
+}
+.legal section h2 {
+  margin-top: 0;
+}
+.legal ul {
+  padding-left: 1.25em;
+  margin-bottom: 0;
+}
+.effective,
+.canonical {
+  color: var(--muted);
+}
+.missing {
+  text-align: center;
+}
+.missing img {
+  transform: rotate(14deg);
+}
+@media (max-width: 980px) {
+  .hero {
+    width: min(92%, 460px);
+    display: flex;
+    flex-direction: column;
+    padding: 30px 0;
+    gap: 26px;
+    text-align: center;
+  }
+  .intro h1 {
+    margin-top: 0.45em;
+    font-size: clamp(2rem, 10vw, 3rem);
+  }
+  .intro p {
+    font-size: 16px;
+    margin: auto;
+  }
+  .cta {
+    align-self: center;
+    margin: 0;
+  }
+}
+.legal .wordmark::before {
+  content: "";
+  display: inline-block;
+  background: url("/favicon.svg") center/contain no-repeat;
+  width: 1.15em;
+  height: 1.15em;
+  vertical-align: middle;
+  margin-right: .25em;
+}

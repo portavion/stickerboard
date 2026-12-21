@@ -1,0 +1,16 @@
+---
+import { readFile } from "node:fs/promises"
+import Site from "../layouts/Site.astro"
+import Wordmark from "../components/Wordmark.astro"
+
+const source = await readFile("../docs/privacy/index.html", "utf8")
+const body = source.match(/<body>([\s\S]*?)<\/body>/)?.[1]
+const summary = body?.match(/<h2>The short version<\/h2>\s*<ul>[\s\S]*?<\/ul>/)?.[0]
+if (!body || !summary) throw new Error("Missing Android privacy notice or short version")
+---
+<Site title="Privacy · stickerboard">
+  <main class="legal">
+    <Wordmark />
+    <Fragment set:html={body.replace(summary, `<section>${summary}</section>`)} />
+  </main>
+</Site>

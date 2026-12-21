@@ -1,0 +1,16 @@
+---
+import Site from "../layouts/Site.astro"
+import Wordmark from "../components/Wordmark.astro"
+import Playground from "../components/Playground"
+---
+<Site title="stickerboard · Your own sticker keyboard for Android">
+  <main class="hero">
+    <div class="intro">
+      <Wordmark />
+      <h1>Tap a sticker.<br />Back to typing.</h1>
+      <p>Your own sticker keyboard for Android. Make stickers from your photos, drop them into a chat, and hop straight back to Gboard.</p>
+    </div>
+    <Playground client:load />
+    <a class="cta" href="#keyboard">Try the keyboard</a>
+  </main>
+</Site>
