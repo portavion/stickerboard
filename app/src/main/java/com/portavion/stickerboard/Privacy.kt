@@ -210,7 +210,7 @@ internal val stickerboardPolicy = PolicyDoc(
         Section(
             "Deleting your stickers",
             listOf(
-                Block.Para("Delete one with the × on its thumbnail."),
+                Block.Para("Long-press a sticker in the library to select one or more, then tap Delete."),
                 Block.Para("Delete all of them by uninstalling stickerboard. There is no copy anywhere else."),
             ),
         ),
