@@ -148,7 +148,7 @@ internal data class Footprint(val permissions: Set<String>, val present: Set<Sdk
 
 internal val stickerboardPolicy = PolicyDoc(
     effective = LocalDate.of(2026, 9, 9),
-    webCopy = "https://portavion.github.io/stickerboard/privacy/",
+    webCopy = "https://sticker.portavion.net/privacy/",
     contact = "portalier.g@gmail.com",
     dataSafety = DataSafety(),
     body = listOf(

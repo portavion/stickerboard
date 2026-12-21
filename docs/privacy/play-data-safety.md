@@ -1,6 +1,6 @@
 # Play Data safety
 
-https://portavion.github.io/stickerboard/privacy/
+https://sticker.portavion.net/privacy/
 
 ## Answers
 

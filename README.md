@@ -37,7 +37,7 @@ Share `app/build/outputs/apk/release/app-release.apk`. Recipients who already ha
 
 ## Privacy
 
-The library screen's menu has a **Privacy policy** item that opens the notice in the app. The public copy is https://portavion.github.io/stickerboard/privacy/.
+The library screen's menu has a **Privacy policy** item that opens the notice in the app. The public copy is https://sticker.portavion.net/privacy/ (with a legacy mirror at https://portavion.github.io/stickerboard/privacy/ for older installs).
 
 To change the notice, edit `Privacy.kt`, then regenerate the committed files:
 
@@ -45,11 +45,7 @@ To change the notice, edit `Privacy.kt`, then regenerate the committed files:
 ./gradlew :app:testDebugUnitTest -Pprivacy.write
 ```
 
-After merge, publish with:
-
-```sh
-bash scripts/publish-privacy.sh
-```
+After merge, deploy `web/` (`cd web && pnpm build && pnpm exec wrangler deploy`), and optionally update the legacy mirror with `bash scripts/publish-privacy.sh`.
 
 ## Backup
 
