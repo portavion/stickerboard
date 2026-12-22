@@ -22,6 +22,8 @@
     <color name="sb_inverse_surface">#24263A</color>
     <color name="sb_inverse_on_surface">#FFFFFF</color>
     <color name="sb_inverse_accent">#AEB9FF</color>
+    <!-- Dark in both modes, so the white crop frame always shows. -->
+    <color name="sb_crop_stage">#24263A</color>
     <color name="sb_keyboard">#E6E9F1</color>
     <color name="sb_wordmark_outline">#FFFFFF</color>
     <!-- The wordmark is a sticker: same cobalt and white border in light and dark. -->

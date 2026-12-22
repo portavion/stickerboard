@@ -35,7 +35,7 @@
         <item quantity="one">%d sticker</item>
         <item quantity="other">%d stickers</item>
     </plurals>
-    <string name="lib_hint">Tap a sticker to rotate, cut out, or give it a white border.</string>
+    <string name="lib_hint">Tap a sticker to crop, rotate, cut out, or give it a white border.</string>
     <string name="lib_got_it">Got it</string>
     <string name="lib_badge_gif">GIF</string>
     <string name="lib_badge_new">NEW</string>
