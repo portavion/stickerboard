@@ -48,6 +48,9 @@ android {
     }
 
     buildTypes {
+        debug {
+            if (project.hasProperty("bench")) applicationIdSuffix = ".bench"
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
@@ -68,6 +71,10 @@ android {
 
     buildFeatures {
         compose = true
+    }
+
+    sourceSets {
+        getByName("main").assets.srcDir("../third_party")
     }
 
     androidResources {
@@ -92,7 +99,6 @@ dependencies {
     implementation("androidx.core:core-ktx:1.16.0")
     implementation("androidx.recyclerview:recyclerview:1.4.0")
     implementation("com.google.ai.edge.litert:litert:2.5.0")
-    implementation("com.google.ai.edge.litert:litert-gpu:2.5.0")
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test:runner:1.6.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")

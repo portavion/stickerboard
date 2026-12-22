@@ -3,37 +3,37 @@ package com.portavion.stickerboard
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
-import android.os.Build
 import android.util.Log
 import com.google.ai.edge.litert.Accelerator
 import com.google.ai.edge.litert.CompiledModel
 import com.google.ai.edge.litert.TensorBuffer
 import java.io.File
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
- * On-device salient subject segmentation backed by a bundled Apache-2.0 IS-Net (`DIS`) 512x512
- * quantized LiteRT model. Runs on the device GPU when supported, falling back to XNNPACK CPU.
- * Holds one warm compiled instance for the process so repeated cutouts pay zero load overhead.
+ * On-device subject segmentation with a bundled BiRefNet-lite (MIT), 768x768 with INT8 weights, on the CPU.
+ * The model needs several hundred MB while loaded and the keyboard shares this process, so it stays in memory
+ * only while something is using it: a [segment] call, or a caller of [keepLoaded].
  */
 object CutoutModel {
     private const val TAG = "stickerboard"
-    private const val ASSET_NAME = "isnet_512_wi8.tflite"
-    internal const val INPUT_SIZE = 512
+    private const val ASSET_NAME = "birefnet_lite_768_wi8.tflite"
+    internal const val INPUT_SIZE = 768
 
     private val lock = Mutex()
+    private var users = 0
     private var engine: Engine? = null
 
-    /** Whether the currently loaded engine runs fully on a non-CPU accelerator (GPU/NPU). */
-    val isHardwareAccelerated: Boolean
-        get() = engine?.gpuAccelerated == true
-
-    /** Pure model inference duration of the last [segment] call, in milliseconds. */
+    /** Duration of the model run in the last [segment] call, in milliseconds, including loading if it wasn't loaded. */
     @Volatile
     var lastInferenceMs: Double = 0.0
         private set
@@ -43,26 +43,27 @@ object CutoutModel {
     var lastRefineMs: Double = 0.0
         private set
 
-    /** Pre-loads and compiles the model in the background so the first cutout starts warm. */
-    suspend fun warmUp(context: Context) {
-        withContext(Dispatchers.IO) {
-            lock.withLock {
-                if (engine == null) {
-                    runCatching { engine = Engine.open(context.applicationContext) }
-                        .onFailure { Log.w(TAG, "cutout warmup failed", it) }
-                }
-            }
+    /** Loads the model so the next [segment] starts at once, and keeps it loaded until the caller is cancelled. */
+    suspend fun keepLoaded(context: Context): Nothing = using {
+        try {
+            withContext(Dispatchers.IO) { lock.withLock { loadedEngine(context) } }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "cutout model failed to load", e)
         }
+        awaitCancellation()
     }
 
     /** Cuts the foreground subject out of [source], returning refined RGBA pixels or a failure. */
-    suspend fun segment(context: Context, source: Bitmap): Segmentation = withContext(Dispatchers.Default) {
+    suspend fun segment(context: Context, source: Bitmap): Segmentation = using {
+        withContext(Dispatchers.Default) { cutOut(context, source) }
+    }
+
+    private suspend fun cutOut(context: Context, source: Bitmap): Segmentation =
         try {
             val tInfer0 = System.nanoTime()
-            val rawMask = lock.withLock {
-                val active = engine ?: Engine.open(context.applicationContext).also { engine = it }
-                active.predictMask(source)
-            }
+            val rawMask = lock.withLock { loadedEngine(context).predictMask(source) }
             lastInferenceMs = (System.nanoTime() - tInfer0) / 1e6
 
             val tRef0 = System.nanoTime()
@@ -76,23 +77,39 @@ object CutoutModel {
             val pixels = IntArray(w * h)
             src.getPixels(pixels, 0, w, 0, 0, w, h)
             val raster = refineMatte(pixels, w, h, rawMask, INPUT_SIZE, INPUT_SIZE)
-                ?: return@withContext Segmentation.Failure.NoSubject
             lastRefineMs = (System.nanoTime() - tRef0) / 1e6
-            Segmentation.Cut(raster)
-        } catch (e: kotlinx.coroutines.CancellationException) {
+            raster?.let { Segmentation.Cut(it) } ?: Segmentation.Failure.NoSubject
+        } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.w(TAG, "cutout inference failed", e)
             Segmentation.Failure.Crashed
         }
+
+    private suspend fun <T> using(block: suspend () -> T): T {
+        lock.withLock { users++ }
+        try {
+            return block()
+        } finally {
+            withContext(NonCancellable + Dispatchers.IO) {
+                lock.withLock {
+                    users--
+                    if (users == 0) {
+                        engine?.close()
+                        engine = null
+                    }
+                }
+            }
+        }
     }
 
-    private class Engine private constructor(
-        private val model: CompiledModel,
-        private val inputBuffers: List<TensorBuffer>,
-        private val outputBuffers: List<TensorBuffer>,
-        val gpuAccelerated: Boolean,
-    ) {
+    private fun loadedEngine(context: Context): Engine =
+        engine ?: Engine(context.applicationContext).also { engine = it }
+
+    private class Engine(context: Context) : AutoCloseable {
+        private val model: CompiledModel
+        private val inputBuffers: List<TensorBuffer>
+        private val outputBuffers: List<TensorBuffer>
         private val inputFloat = FloatArray(INPUT_SIZE * INPUT_SIZE * 3)
         private val inputPixels = IntArray(INPUT_SIZE * INPUT_SIZE)
         private val scaled = Bitmap.createBitmap(INPUT_SIZE, INPUT_SIZE, Bitmap.Config.ARGB_8888)
@@ -100,74 +117,53 @@ object CutoutModel {
         private val matrix = Matrix()
         private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
 
+        init {
+            val cacheDir = File(context.codeCacheDir, "litert_cutout").apply { mkdirs() }
+            val options = CompiledModel.Options(Accelerator.CPU).apply {
+                cpuOptions = CompiledModel.CpuOptions(
+                    numThreads = Runtime.getRuntime().availableProcessors().coerceIn(2, MAX_THREADS),
+                    xnnPackWeightCachePath = File(cacheDir, "birefnet_lite_768_wi8.xnnpack").absolutePath,
+                )
+            }
+            model = CompiledModel.create(context.assets, ASSET_NAME, options)
+            try {
+                inputBuffers = model.createInputBuffers()
+                outputBuffers = model.createOutputBuffers()
+            } catch (e: Exception) {
+                model.close()
+                throw e
+            }
+        }
+
         fun predictMask(source: Bitmap): FloatArray {
             matrix.setScale(
                 INPUT_SIZE.toFloat() / source.width,
                 INPUT_SIZE.toFloat() / source.height,
             )
+            canvas.drawColor(Color.BLACK)
             canvas.drawBitmap(source, matrix, paint)
             scaled.getPixels(inputPixels, 0, INPUT_SIZE, 0, 0, INPUT_SIZE, INPUT_SIZE)
             val inv255 = 1f / 255f
             var dst = 0
-            for (i in inputPixels.indices) {
-                val p = inputPixels[i]
-                inputFloat[dst++] = ((p ushr 16) and 0xFF) * inv255 - 0.5f
-                inputFloat[dst++] = ((p ushr 8) and 0xFF) * inv255 - 0.5f
-                inputFloat[dst++] = (p and 0xFF) * inv255 - 0.5f
+            for (p in inputPixels) {
+                inputFloat[dst++] = ((p ushr 16) and 0xFF) * inv255
+                inputFloat[dst++] = ((p ushr 8) and 0xFF) * inv255
+                inputFloat[dst++] = (p and 0xFF) * inv255
             }
             inputBuffers[0].writeFloat(inputFloat)
             model.run(inputBuffers, outputBuffers)
             return outputBuffers[0].readFloat()
         }
 
-        companion object {
-            fun open(context: Context): Engine {
-                val cacheDir = File(context.codeCacheDir, "litert_cutout").apply { mkdirs() }
-                val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
-                val cpuOptions = CompiledModel.CpuOptions(
-                    numThreads = threads,
-                    xnnPackWeightCachePath = File(cacheDir, "isnet_512_wi8_v1.xnnpack").absolutePath,
-                )
-                val gpuOptions = CompiledModel.GpuOptions(
-                    allowSrcQuantizedFcConvOps = true,
-                    precision = CompiledModel.GpuOptions.Precision.FP16,
-                    serializationDir = cacheDir.absolutePath,
-                    modelCacheKey = "isnet_512_wi8_v1",
-                    serializeProgramCache = true,
-                )
-                val model = if (!isSoftwareGpuDevice()) {
-                    try {
-                        val opts = CompiledModel.Options(Accelerator.GPU, Accelerator.CPU).apply {
-                            this.cpuOptions = cpuOptions
-                            this.gpuOptions = gpuOptions
-                        }
-                        CompiledModel.create(context.assets, ASSET_NAME, opts)
-                    } catch (e: Exception) {
-                        Log.i(TAG, "GPU delegate unavailable, using CPU XNNPACK: ${e.message}")
-                        val opts = CompiledModel.Options(Accelerator.CPU).apply {
-                            this.cpuOptions = cpuOptions
-                        }
-                        CompiledModel.create(context.assets, ASSET_NAME, opts)
-                    }
-                } else {
-                    val opts = CompiledModel.Options(Accelerator.CPU).apply {
-                        this.cpuOptions = cpuOptions
-                    }
-                    CompiledModel.create(context.assets, ASSET_NAME, opts)
-                }
-                val inBufs = model.createInputBuffers()
-                val outBufs = model.createOutputBuffers()
-                val gpu = runCatching { model.isNonCpuFullyAccelerated() }.getOrDefault(false)
-                Log.i(TAG, "CutoutModel ready (gpu=$gpu, threads=$threads)")
-                return Engine(model, inBufs, outBufs, gpu)
-            }
+        override fun close() {
+            inputBuffers.forEach { it.close() }
+            outputBuffers.forEach { it.close() }
+            model.close()
+            scaled.recycle()
+        }
 
-            // Android emulator SwiftShader exposes GLES 3.1 on CPU, making GPU shaders far slower than XNNPACK.
-            private fun isSoftwareGpuDevice(): Boolean =
-                Build.HARDWARE.contains("ranchu") ||
-                    Build.HARDWARE.contains("goldfish") ||
-                    Build.PRODUCT.startsWith("sdk_") ||
-                    Build.FINGERPRINT.startsWith("generic")
+        private companion object {
+            const val MAX_THREADS = 4
         }
     }
 }
