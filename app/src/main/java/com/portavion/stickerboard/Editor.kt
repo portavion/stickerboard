@@ -2,7 +2,6 @@ package com.portavion.stickerboard
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.Matrix
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -18,6 +17,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
@@ -34,12 +35,14 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -62,6 +65,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.colorResource
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -74,8 +78,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 sealed interface Segmentation {
@@ -116,26 +118,56 @@ sealed interface SaveAction {
     /** Deletes the saved look, so the keyboard sends the original file. */
     data object ClearLook : SaveAction
 
-    /** Writes [style] turned by [turn] as the saved look. */
-    data class Write(val style: Style, val turn: QuarterTurn) : SaveAction
+    /** Writes [style] as the saved look. */
+    data class Write(val style: Style) : SaveAction
 }
 
-/** What saving [chosen] turned by [rotation] takes, given whether the sticker already has a saved look. */
-fun resolveSaveAction(hasSavedLook: Boolean, chosen: Style, rotation: QuarterTurn): SaveAction {
+/**
+ * What saving [chosen] takes, given whether the sticker already has a saved look. With [photoEdited]
+ * even [Style.Original] is written, because it holds the edited photo and not the original file.
+ */
+fun resolveSaveAction(hasSavedLook: Boolean, chosen: Style, photoEdited: Boolean): SaveAction {
     val sending = if (hasSavedLook) Style.Saved else Style.Original
     return when {
-        rotation != QuarterTurn.Zero -> SaveAction.Write(chosen, rotation)
+        photoEdited -> SaveAction.Write(chosen)
         chosen == sending -> SaveAction.None
         chosen == Style.Original -> SaveAction.ClearLook
-        else -> SaveAction.Write(chosen, rotation)
+        else -> SaveAction.Write(chosen)
     }
 }
 
-/** How far the cutout has got. The photo can be turned and saved in every one of these. */
+/** How far the cutout has got. The photo can be saved in every one of these. */
 sealed interface CutoutState {
     data object Running : CutoutState
     data class Done(val cut: Raster) : CutoutState
     data class Failed(val why: Segmentation.Failure) : CutoutState
+}
+
+/** The two stages of an open editor. */
+sealed interface EditorStep {
+    /** Cropping, turning and flipping the original. [photo] is the original in [edit]'s orientation, uncropped. */
+    data class Adjust(val edit: PhotoEdit, val photo: Bitmap) : EditorStep
+
+    /**
+     * Picking a style for the photo with [appliedEdit] applied. [previews] holds every style on offer,
+     * in display order. [Style.Original] is always there, and [Style.Saved] only for an unedited photo.
+     * [chosen] is null until the person picks a style.
+     */
+    data class StyleStage(
+        val appliedEdit: PhotoEdit,
+        val cutout: CutoutState,
+        val previews: Map<Style, Bitmap>,
+        val chosen: Style? = null,
+        val saving: Boolean = false,
+    ) : EditorStep {
+        /** The style on the stage: the pick, else the saved look, else White border once it is ready. */
+        val activeStyle: Style
+            get() = chosen?.takeIf { it in previews } ?: when {
+                Style.Saved in previews -> Style.Saved
+                cutout is CutoutState.Done -> Style.Styled(Look.DieCut)
+                else -> Style.Original
+            }
+    }
 }
 
 /** The editor screen's whole state. The UI renders it and nothing else. */
@@ -148,32 +180,24 @@ sealed interface Editor {
     /** The original can't be decoded, so there is nothing to edit. */
     data class Unreadable(override val sticker: Sticker) : Editor
 
-    /**
-     * The original is on screen. [previews] holds every style on offer turned by [rotation], in
-     * display order. [chosen] is null until the person picks a style.
-     */
+    /** The original is decoded and [step] is on screen. */
     data class Ready(
         override val sticker: Sticker,
         val source: Bitmap,
         val saved: Bitmap?,
-        val cutout: CutoutState,
-        val previews: Map<Style, Bitmap>,
-        val chosen: Style? = null,
-        val rotation: QuarterTurn = QuarterTurn.Zero,
-        val saving: Boolean = false,
+        val step: EditorStep,
     ) : Editor {
         /** The style the keyboard sends today. */
         val sending: Style get() = if (sticker.look == null) Style.Original else Style.Saved
 
-        /** The style on the stage: the pick, else what the keyboard sends now when there is a saved look, else White border. */
-        val activeStyle: Style
-            get() = chosen ?: when {
-                saved != null -> Style.Saved
-                cutout is CutoutState.Done -> Style.Styled(Look.DieCut)
-                else -> Style.Original
+        val saveAction: SaveAction
+            get() = when (step) {
+                is EditorStep.Adjust -> SaveAction.None
+                is EditorStep.StyleStage ->
+                    resolveSaveAction(sticker.look != null, step.activeStyle, photoEdited = !step.appliedEdit.isIdentity)
             }
 
-        val saveAction: SaveAction get() = resolveSaveAction(sticker.look != null, activeStyle, rotation)
+        val saving: Boolean get() = step is EditorStep.StyleStage && step.saving
 
         val canSave: Boolean get() = !saving && saveAction != SaveAction.None
     }
@@ -193,38 +217,61 @@ class EditorSession private constructor(
         private set
 
     private var segmentJob: Job? = null
-    private var dieCutJob: Job? = null
     private var saveJob: Job? = null
-    private val dieCutLock = Mutex()
-    private val rendered = HashMap<Pair<Style, QuarterTurn>, Bitmap>()
+    private var leftStyles: EditorStep.StyleStage? = null
+    private val oriented = HashMap<Orientation, Bitmap>()
 
     /** Stops everything still running. */
     fun cancel() {
         segmentJob?.cancel()
-        dieCutJob?.cancel()
         saveJob?.cancel()
     }
 
-    /** Puts [style] on the stage. */
-    fun pick(style: Style) {
+    /** Replaces the photo edit with what [change] makes of it. */
+    fun edit(change: (PhotoEdit) -> PhotoEdit) {
         val ready = state as? Editor.Ready ?: return
-        if (ready.saving) return
-        state = ready.copy(chosen = style)
+        val adjust = ready.step as? EditorStep.Adjust ?: return
+        state = ready.copy(step = adjustStep(ready.source, change(adjust.edit)))
     }
 
-    /** Turns every style a quarter turn, to the right when [clockwise], else to the left. */
-    fun rotate(clockwise: Boolean) {
+    /** Applies the photo edit and cuts out the result, or shows the last cutout again when the photo is the same. */
+    fun proceedToStyles() {
         val ready = state as? Editor.Ready ?: return
-        if (ready.saving) return
-        show(ready.copy(rotation = if (clockwise) ready.rotation.clockwise() else ready.rotation.counterClockwise()))
+        val edit = (ready.step as? EditorStep.Adjust)?.edit ?: return
+        val left = leftStyles
+        if (left != null && left.cutout !is CutoutState.Running &&
+            left.appliedEdit.orientation == edit.orientation && left.appliedEdit.crop == edit.crop
+        ) {
+            state = ready.copy(step = left.copy(appliedEdit = edit))
+            return
+        }
+        val previews = buildMap {
+            put(Style.Original, orientedPhoto(ready.source, edit.orientation).applyCrop(edit.crop))
+            if (edit.isIdentity && ready.saved != null) put(Style.Saved, ready.saved)
+        }
+        state = ready.copy(step = EditorStep.StyleStage(edit, CutoutState.Running, previews, chosen = left?.chosen))
+        startCutout()
     }
 
-    /** Runs segmentation again after a failure, keeping the rotation and the picked style. */
-    fun retry() {
+    /** Goes back to the photo edit, stopping a cutout that is still running. */
+    fun backToAdjust() {
         val ready = state as? Editor.Ready ?: return
-        if (ready.saving || ready.cutout !is CutoutState.Failed) return
+        val styles = ready.step as? EditorStep.StyleStage ?: return
+        if (styles.saving) return
         segmentJob?.cancel()
-        segmentJob = scope.launch(Dispatchers.Main.immediate) { cutOut(ready.source) }
+        leftStyles = styles
+        state = ready.copy(step = adjustStep(ready.source, styles.appliedEdit))
+    }
+
+    /** Puts [style] on the stage. */
+    fun pick(style: Style) = updateStyles { if (it.saving) it else it.copy(chosen = style) }
+
+    /** Runs segmentation again after a failure, keeping the picked style. */
+    fun retry() {
+        val styles = (state as? Editor.Ready)?.step as? EditorStep.StyleStage ?: return
+        if (styles.saving || styles.cutout !is CutoutState.Failed) return
+        updateStyles { it.copy(cutout = CutoutState.Running) }
+        startCutout()
     }
 
     /**
@@ -233,9 +280,10 @@ class EditorSession private constructor(
      */
     fun save(store: StickerStore, onSaved: () -> Unit, onFailed: () -> Unit) {
         val ready = state as? Editor.Ready ?: return
+        val styles = ready.step as? EditorStep.StyleStage ?: return
         if (!ready.canSave) return
         cancel()
-        state = ready.copy(saving = true)
+        updateStyles { it.copy(saving = true) }
         saveJob = scope.launch(Dispatchers.Main.immediate) {
             val saved = when (val action = ready.saveAction) {
                 SaveAction.None -> true
@@ -244,11 +292,7 @@ class EditorSession private constructor(
                     true
                 }
                 is SaveAction.Write -> {
-                    val pixels = if (action.style == DIE_CUT && ready.cutout is CutoutState.Done) {
-                        renderOrCachedDieCut(ready.cutout.cut, action.turn)
-                    } else {
-                        ready.previews.getValue(action.style)
-                    }
+                    val pixels = styles.previews.getValue(action.style)
                     withContext(Dispatchers.IO) { store.saveLook(sticker, pixels) } != null
                 }
             }
@@ -256,11 +300,9 @@ class EditorSession private constructor(
                 onSaved()
                 return@launch
             }
-            show(ready)
+            updateStyles { it.copy(saving = false) }
             onFailed()
-            if (ready.cutout is CutoutState.Running) {
-                segmentJob = scope.launch(Dispatchers.Main.immediate) { cutOut(ready.source) }
-            }
+            if (styles.cutout is CutoutState.Running) startCutout()
         }
     }
 
@@ -272,64 +314,46 @@ class EditorSession private constructor(
                 return@launch
             }
             val saved = withContext(Dispatchers.IO) { sticker.look?.let { StickerStore.decode(it, maxPx = 1024) } }
-            rendered[Style.Original to QuarterTurn.Zero] = source
-            if (saved != null) rendered[Style.Saved to QuarterTurn.Zero] = saved
-            show(Editor.Ready(sticker, source, saved, CutoutState.Running, previews = emptyMap()))
-            cutOut(source)
+            state = Editor.Ready(sticker, source, saved, adjustStep(source, PhotoEdit()))
         }
     }
 
-    private suspend fun cutOut(source: Bitmap) {
-        showCutout(CutoutState.Running)
-        when (val segmentation = segment(context, source)) {
-            is Segmentation.Cut -> {
-                val looks = withContext(Dispatchers.Default) {
-                    Look.all.associateWith { it.render(segmentation.raster).toBitmap() }
+    private fun startCutout() {
+        val styles = (state as? Editor.Ready)?.step as? EditorStep.StyleStage ?: return
+        val prepared = styles.previews.getValue(Style.Original)
+        segmentJob = scope.launch(Dispatchers.Main.immediate) {
+            when (val segmentation = segment(context, prepared)) {
+                is Segmentation.Cut -> {
+                    val looks = withContext(Dispatchers.Default) {
+                        Look.all.associate { Style.Styled(it) to it.render(segmentation.raster).toBitmap() }
+                    }
+                    updateStyles {
+                        val saved = it.previews.filterKeys { style -> style == Style.Saved }
+                        it.copy(
+                            cutout = CutoutState.Done(segmentation.raster),
+                            previews = mapOf(Style.Original to prepared) + looks + saved,
+                        )
+                    }
                 }
-                looks.forEach { (look, bitmap) -> rendered[Style.Styled(look) to QuarterTurn.Zero] = bitmap }
-                showCutout(CutoutState.Done(segmentation.raster))
+                is Segmentation.Failure -> updateStyles { it.copy(cutout = CutoutState.Failed(segmentation)) }
             }
-            is Segmentation.Failure -> showCutout(CutoutState.Failed(segmentation))
         }
     }
 
-    private fun showCutout(cutout: CutoutState) {
+    private fun updateStyles(change: (EditorStep.StyleStage) -> EditorStep.StyleStage) {
         val ready = state as? Editor.Ready ?: return
-        show(ready.copy(cutout = cutout))
+        val styles = ready.step as? EditorStep.StyleStage ?: return
+        state = ready.copy(step = change(styles))
     }
 
-    private fun show(ready: Editor.Ready) {
-        dieCutJob?.cancel()
-        state = ready.copy(previews = provisionalPreviews(ready.rotation))
-        val cut = (ready.cutout as? CutoutState.Done)?.cut ?: return
-        if (DIE_CUT to ready.rotation in rendered) return
-        dieCutJob = scope.launch(Dispatchers.Main.immediate) {
-            val exact = renderOrCachedDieCut(cut, ready.rotation)
-            val current = state as? Editor.Ready ?: return@launch
-            if (current.rotation != ready.rotation) return@launch
-            state = current.copy(previews = current.previews + (DIE_CUT to exact))
-        }
-    }
+    private fun adjustStep(source: Bitmap, edit: PhotoEdit) =
+        EditorStep.Adjust(edit, orientedPhoto(source, edit.orientation))
 
-    private fun provisionalPreviews(turn: QuarterTurn): Map<Style, Bitmap> = buildMap {
-        for (style in listOf(Style.Original) + Look.all.map { Style.Styled(it) } + Style.Saved) {
-            val upright = rendered[style to QuarterTurn.Zero] ?: continue
-            val turned = rendered[style to turn]
-                ?: upright.rotated(turn).also { if (style != DIE_CUT) rendered[style to turn] = it }
-            put(style, turned)
-        }
-    }
-
-    private suspend fun renderOrCachedDieCut(cut: Raster, turn: QuarterTurn): Bitmap = dieCutLock.withLock {
-        rendered[DIE_CUT to turn]
-            ?: withContext(Dispatchers.Default) { Look.DieCut.render(cut, turn).toBitmap() }
-                .also { rendered[DIE_CUT to turn] = it }
-    }
+    private fun orientedPhoto(source: Bitmap, orientation: Orientation): Bitmap =
+        oriented.getOrPut(orientation) { source.applyOrientation(orientation) }
 
     companion object {
-        private val DIE_CUT = Style.Styled(Look.DieCut)
-
-        /** Opens an editor on [sticker] and starts segmenting it in [scope]. */
+        /** Opens an editor on [sticker] and decodes it in [scope]. */
         fun start(context: Context, scope: CoroutineScope, sticker: Sticker): EditorSession {
             val session = EditorSession(sticker, context.applicationContext, scope)
             session.open()
@@ -341,6 +365,7 @@ class EditorSession private constructor(
 /**
  * The full-screen editor for [session]. Saves or clears the look through [store], then calls [onDone].
  * Close and back do nothing during a save, so [onDone] never runs before the look is on disk.
+ * Back on the styles returns to the photo edit.
  */
 @Composable
 fun EditorRoute(session: EditorSession, store: StickerStore, onDone: () -> Unit) {
@@ -351,39 +376,9 @@ fun EditorRoute(session: EditorSession, store: StickerStore, onDone: () -> Unit)
             onDone()
         }
     }
-    BackHandler(onBack = close)
-    EditorScreen(
-        state = session.state,
-        onPick = session::pick,
-        onRotateLeft = { session.rotate(clockwise = false) },
-        onRotateRight = { session.rotate(clockwise = true) },
-        onSave = {
-            session.save(
-                store,
-                onSaved = onDone,
-                onFailed = { Toast.makeText(context, R.string.save_failed, Toast.LENGTH_LONG).show() },
-            )
-        },
-        onRetry = session::retry,
-        onUseOriginal = {
-            store.clearLook(session.sticker)
-            close()
-        },
-        onClose = close,
-    )
-}
-
-@Composable
-private fun EditorScreen(
-    state: Editor,
-    onPick: (Style) -> Unit,
-    onRotateLeft: () -> Unit,
-    onRotateRight: () -> Unit,
-    onSave: () -> Unit,
-    onRetry: () -> Unit,
-    onUseOriginal: () -> Unit,
-    onClose: () -> Unit,
-) {
+    BackHandler {
+        if ((session.state as? Editor.Ready)?.step is EditorStep.StyleStage) session.backToAdjust() else close()
+    }
     val colors = MaterialTheme.colorScheme
     Column(
         modifier = Modifier
@@ -391,181 +386,271 @@ private fun EditorScreen(
             .background(colors.background)
             .safeDrawingPadding()
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth().height(64.dp).padding(start = 4.dp, end = 16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            IconButton(onClick = onClose) {
-                Icon(Icons.Rounded.Close, contentDescription = stringResource(R.string.look_close))
-            }
-            Text(
-                stringResource(R.string.editor_title),
-                style = MaterialTheme.typography.titleLarge,
-                modifier = Modifier.weight(1f).padding(start = 4.dp),
-            )
-            if (state !is Editor.Unreadable) {
-                Button(
-                    onClick = onSave,
-                    enabled = state is Editor.Ready && state.canSave,
-                ) { Text(stringResource(R.string.look_save)) }
-            }
-        }
-
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp)
-                .clip(RoundedCornerShape(24.dp))
-                .drawBehind {
-                    drawRect(colors.surfaceContainerLowest)
-                    val tile = 11.dp.toPx()
-                    var row = 0
-                    while (row * tile < size.height) {
-                        var col = row and 1
-                        while (col * tile < size.width) {
-                            drawRect(colors.surfaceContainer, Offset(col * tile, row * tile), Size(tile, tile))
-                            col += 2
-                        }
-                        row++
+        val state = session.state
+        val step = (state as? Editor.Ready)?.step
+        if (state is Editor.Ready && step is EditorStep.StyleStage) {
+            TopBar(
+                title = R.string.editor_title,
+                navigation = {
+                    IconButton(onClick = session::backToAdjust, enabled = !step.saving) {
+                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = stringResource(R.string.editor_back_to_edit))
                     }
                 },
-            contentAlignment = Alignment.Center,
+            ) {
+                Button(
+                    onClick = {
+                        session.save(
+                            store,
+                            onSaved = onDone,
+                            onFailed = { Toast.makeText(context, R.string.save_failed, Toast.LENGTH_LONG).show() },
+                        )
+                    },
+                    enabled = state.canSave,
+                ) { Text(stringResource(R.string.look_save)) }
+            }
+            StyleStage(
+                step,
+                sending = state.sending,
+                onPick = session::pick,
+                onRetry = session::retry,
+                onEditPhoto = session::backToAdjust,
+                onUseOriginal = {
+                    store.clearLook(session.sticker)
+                    close()
+                },
+            )
+            return@Column
+        }
+
+        TopBar(
+            title = R.string.editor_edit_photo,
+            navigation = {
+                IconButton(onClick = close) {
+                    Icon(Icons.Rounded.Close, contentDescription = stringResource(R.string.look_close))
+                }
+            },
         ) {
-            if (state is Editor.Ready) {
-                Image(
-                    bitmap = state.previews.getValue(state.activeStyle).asImageBitmap(),
-                    contentDescription = null,
-                    modifier = Modifier.fillMaxSize().padding(28.dp),
-                    contentScale = ContentScale.Fit,
+            if (state !is Editor.Unreadable) {
+                Button(onClick = session::proceedToStyles, enabled = step != null) { Text(stringResource(R.string.editor_next)) }
+            }
+        }
+        val stage = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 16.dp)
+        if (step is EditorStep.Adjust) {
+            CropStage(
+                bitmap = step.photo,
+                crop = step.edit.crop,
+                aspectRatio = step.edit.aspect.ratio,
+                enabled = true,
+                onCropChange = { crop -> session.edit { it.withCrop(crop) } },
+                modifier = stage,
+            )
+        } else {
+            Box(stage.background(colorResource(R.color.sb_crop_stage), RoundedCornerShape(24.dp)))
+        }
+        if (state is Editor.Unreadable) {
+            FailureCard(R.string.look_unreadable, R.string.look_unreadable_body) {
+                TextButton(onClick = close) { Text(stringResource(R.string.look_close)) }
+            }
+        } else {
+            AdjustControls(
+                edit = (step as? EditorStep.Adjust)?.edit ?: PhotoEdit(),
+                source = (state as? Editor.Ready)?.source,
+                onEdit = session::edit,
+            )
+        }
+    }
+}
+
+@Composable
+private fun TopBar(title: Int, navigation: @Composable () -> Unit, action: @Composable () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth().height(64.dp).padding(start = 4.dp, end = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        navigation()
+        Text(
+            stringResource(title),
+            style = MaterialTheme.typography.titleLarge,
+            modifier = Modifier.weight(1f).padding(start = 4.dp),
+        )
+        action()
+    }
+}
+
+/** Crop shapes over the turn, flip and reset buttons. Disabled while [source] is null. */
+@Composable
+private fun AdjustControls(edit: PhotoEdit, source: Bitmap?, onEdit: ((PhotoEdit) -> PhotoEdit) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val enabled = source != null
+    Column(
+        Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            AspectPreset.entries.forEach { preset ->
+                FilterChip(
+                    selected = preset == edit.aspect,
+                    onClick = { if (source != null) onEdit { it.withAspect(preset, source.width, source.height) } },
+                    label = {
+                        Text(
+                            stringResource(
+                                when (preset) {
+                                    AspectPreset.Free -> R.string.aspect_free
+                                    AspectPreset.Square -> R.string.aspect_square
+                                    AspectPreset.Wide4x3 -> R.string.aspect_wide
+                                    AspectPreset.Tall3x4 -> R.string.aspect_tall
+                                }
+                            )
+                        )
+                    },
+                    enabled = enabled,
+                    shape = CircleShape,
                 )
             }
-            val cutout = (state as? Editor.Ready)?.cutout
-            if (cutout is CutoutState.Running) {
-                // Dim the photo and sweep a soft band of light over it while the cutout runs.
-                val sweep by rememberInfiniteTransition(label = "scan").animateFloat(
-                    initialValue = 0f,
-                    targetValue = 1f,
-                    animationSpec = infiniteRepeatable(tween(2400, easing = FastOutSlowInEasing), RepeatMode.Reverse),
-                    label = "scan",
-                )
-                Box(
-                    Modifier.fillMaxSize().background(colors.scrim.copy(alpha = 0.38f)).drawBehind {
-                        val band = 90.dp.toPx()
-                        val top = (size.height - band) * sweep
-                        drawRect(
-                            Brush.verticalGradient(
-                                listOf(Color.Transparent, Color.White.copy(alpha = 0.35f), Color.Transparent),
-                                startY = top,
-                                endY = top + band,
-                            ),
-                            topLeft = Offset(0f, top),
-                            size = Size(size.width, band),
-                        )
-                    }
-                )
-                Surface(
-                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 14.dp),
-                    shape = CircleShape,
-                    color = colors.surfaceContainerLowest,
-                    shadowElevation = 6.dp,
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(18.dp),
-                            strokeWidth = 2.5.dp,
-                            trackColor = colors.primaryContainer,
-                        )
-                        Text(
-                            stringResource(R.string.editor_finding),
-                            style = MaterialTheme.typography.labelLarge,
-                        )
-                    }
+        }
+        Surface(
+            shape = CircleShape,
+            color = colors.surfaceContainerLowest,
+            border = BorderStroke(1.dp, colors.outlineVariant),
+        ) {
+            Row(Modifier.padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = { onEdit(PhotoEdit::rotateCounterClockwise) }, enabled = enabled) {
+                    Icon(painterResource(R.drawable.ic_ed_rotate_left), contentDescription = stringResource(R.string.editor_rotate_left))
+                }
+                IconButton(onClick = { onEdit(PhotoEdit::rotateClockwise) }, enabled = enabled) {
+                    Icon(painterResource(R.drawable.ic_ed_rotate_right), contentDescription = stringResource(R.string.editor_rotate_right))
+                }
+                IconButton(onClick = { onEdit(PhotoEdit::flipHorizontal) }, enabled = enabled) {
+                    Icon(painterResource(R.drawable.ic_ed_flip_horizontal), contentDescription = stringResource(R.string.editor_flip))
+                }
+                TextButton(onClick = { onEdit(PhotoEdit::reset) }, enabled = !edit.isIdentity) {
+                    Text(stringResource(R.string.editor_reset))
                 }
             }
         }
+    }
+}
 
-        if (state is Editor.Ready) {
+@Composable
+private fun ColumnScope.StyleStage(
+    step: EditorStep.StyleStage,
+    sending: Style,
+    onPick: (Style) -> Unit,
+    onRetry: () -> Unit,
+    onEditPhoto: () -> Unit,
+    onUseOriginal: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    Box(
+        modifier = Modifier
+            .weight(1f)
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .clip(RoundedCornerShape(24.dp))
+            .drawBehind { drawCheckerboard(colors.surfaceContainerLowest, colors.surfaceContainer) },
+        contentAlignment = Alignment.Center,
+    ) {
+        Image(
+            bitmap = step.previews.getValue(step.activeStyle).asImageBitmap(),
+            contentDescription = null,
+            modifier = Modifier.fillMaxSize().padding(28.dp),
+            contentScale = ContentScale.Fit,
+        )
+        if (step.cutout is CutoutState.Running) {
+            // Dim the photo and sweep a soft band of light over it while the cutout runs.
+            val sweep by rememberInfiniteTransition(label = "scan").animateFloat(
+                initialValue = 0f,
+                targetValue = 1f,
+                animationSpec = infiniteRepeatable(tween(2400, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+                label = "scan",
+            )
+            Box(
+                Modifier.fillMaxSize().background(colors.scrim.copy(alpha = 0.38f)).drawBehind {
+                    val band = 90.dp.toPx()
+                    val top = (size.height - band) * sweep
+                    drawRect(
+                        Brush.verticalGradient(
+                            listOf(Color.Transparent, Color.White.copy(alpha = 0.35f), Color.Transparent),
+                            startY = top,
+                            endY = top + band,
+                        ),
+                        topLeft = Offset(0f, top),
+                        size = Size(size.width, band),
+                    )
+                }
+            )
             Surface(
-                modifier = Modifier.align(Alignment.CenterHorizontally).padding(top = 12.dp),
+                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 14.dp),
                 shape = CircleShape,
                 color = colors.surfaceContainerLowest,
-                border = BorderStroke(1.dp, colors.outlineVariant),
+                shadowElevation = 6.dp,
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = onRotateLeft, enabled = !state.saving) {
-                        Icon(painterResource(R.drawable.ic_ed_rotate_left), contentDescription = stringResource(R.string.editor_rotate_left))
-                    }
-                    if (state.rotation != QuarterTurn.Zero) {
-                        Text(
-                            "${state.rotation.degrees}°",
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
-                    IconButton(onClick = onRotateRight, enabled = !state.saving) {
-                        Icon(painterResource(R.drawable.ic_ed_rotate_right), contentDescription = stringResource(R.string.editor_rotate_right))
-                    }
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.5.dp,
+                        trackColor = colors.primaryContainer,
+                    )
+                    Text(
+                        stringResource(R.string.editor_finding),
+                        style = MaterialTheme.typography.labelLarge,
+                    )
                 }
             }
         }
+    }
 
-        when (state) {
-            is Editor.Loading -> PlaceholderTiles()
-            is Editor.Unreadable -> FailureCard(R.string.look_unreadable, R.string.look_unreadable_body) {
-                TextButton(onClick = onClose) { Text(stringResource(R.string.look_close)) }
+    when (val cutout = step.cutout) {
+        is CutoutState.Running -> PlaceholderTiles()
+        is CutoutState.Done -> Row(
+            Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 16.dp).selectableGroup(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            step.previews.forEach { (style, bitmap) ->
+                StyleTile(
+                    label = when (style) {
+                        Style.Original -> R.string.style_original
+                        Style.Saved -> R.string.style_saved
+                        is Style.Styled -> when (style.look) {
+                            Look.Cutout -> R.string.look_cutout
+                            Look.DieCut -> R.string.look_white_border
+                        }
+                    },
+                    image = bitmap,
+                    crop = style == Style.Original,
+                    selected = style == step.activeStyle,
+                    sending = style == sending && step.appliedEdit.isIdentity,
+                    onClick = { onPick(style) },
+                )
             }
-            is Editor.Ready -> when (val cutout = state.cutout) {
-                is CutoutState.Running -> PlaceholderTiles()
-                is CutoutState.Done -> Row(
-                    Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 16.dp).selectableGroup(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    state.previews.forEach { (style, bitmap) ->
-                        StyleTile(
-                            label = when (style) {
-                                Style.Original -> R.string.style_original
-                                Style.Saved -> R.string.style_saved
-                                is Style.Styled -> when (style.look) {
-                                    Look.Cutout -> R.string.look_cutout
-                                    Look.DieCut -> R.string.look_white_border
-                                }
-                            },
-                            image = bitmap,
-                            crop = style == Style.Original,
-                            selected = style == state.activeStyle,
-                            sending = style == state.sending && state.rotation == QuarterTurn.Zero,
-                            onClick = { onPick(style) },
-                        )
-                    }
+        }
+        is CutoutState.Failed -> {
+            val (title, body) = when (cutout.why) {
+                Segmentation.Failure.NoSubject -> R.string.look_no_subject to R.string.look_no_subject_body
+                Segmentation.Failure.Crashed -> R.string.look_crashed to R.string.look_crashed_body
+            }
+            FailureCard(title, body) {
+                if (sending == Style.Saved) {
+                    TextButton(onClick = onUseOriginal, enabled = !step.saving) { Text(stringResource(R.string.look_use_original)) }
                 }
-                is CutoutState.Failed -> {
-                    val (title, body) = when (cutout.why) {
-                        Segmentation.Failure.NoSubject -> R.string.look_no_subject to R.string.look_no_subject_body
-                        Segmentation.Failure.Crashed -> R.string.look_crashed to R.string.look_crashed_body
+                if (cutout.why.retryable) {
+                    TextButton(onClick = onEditPhoto, enabled = !step.saving) { Text(stringResource(R.string.editor_edit_photo)) }
+                    Button(
+                        onClick = onRetry,
+                        enabled = !step.saving,
+                        contentPadding = ButtonDefaults.ButtonWithIconContentPadding,
+                    ) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(ButtonDefaults.IconSize))
+                        Spacer(Modifier.width(ButtonDefaults.IconSpacing))
+                        Text(stringResource(R.string.editor_try_again))
                     }
-                    FailureCard(title, body) {
-                        if (state.sticker.look != null) {
-                            TextButton(onClick = onUseOriginal, enabled = !state.saving) { Text(stringResource(R.string.look_use_original)) }
-                        } else {
-                            TextButton(onClick = onClose, enabled = !state.saving) { Text(stringResource(R.string.look_close)) }
-                        }
-                        if (cutout.why.retryable) {
-                            Button(
-                                onClick = onRetry,
-                                enabled = !state.saving,
-                                contentPadding = ButtonDefaults.ButtonWithIconContentPadding,
-                            ) {
-                                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(ButtonDefaults.IconSize))
-                                Spacer(Modifier.width(ButtonDefaults.IconSpacing))
-                                Text(stringResource(R.string.editor_try_again))
-                            }
-                        }
-                    }
+                } else {
+                    Button(onClick = onEditPhoto, enabled = !step.saving) { Text(stringResource(R.string.editor_edit_photo)) }
                 }
             }
         }
@@ -585,7 +670,7 @@ private fun PlaceholderTiles() {
 }
 
 @Composable
-private fun FailureCard(title: Int, body: Int, actions: @Composable RowScope.() -> Unit) {
+private fun FailureCard(title: Int, body: Int, actions: @Composable () -> Unit) {
     val colors = MaterialTheme.colorScheme
     Surface(
         modifier = Modifier.fillMaxWidth().padding(16.dp),
@@ -599,11 +684,7 @@ private fun FailureCard(title: Int, body: Int, actions: @Composable RowScope.() 
                 Text(stringResource(title), style = MaterialTheme.typography.titleMedium.copy(fontFamily = Bricolage, fontWeight = FontWeight.Bold))
             }
             Text(stringResource(body), style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                content = actions,
-            )
+            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) { actions() }
         }
     }
 }
@@ -686,9 +767,3 @@ private fun RowScope.StyleTile(
 
 private fun Raster.toBitmap(): Bitmap =
     Bitmap.createBitmap(argb, width, height, Bitmap.Config.ARGB_8888)
-
-private fun Bitmap.rotated(turn: QuarterTurn): Bitmap {
-    if (turn == QuarterTurn.Zero) return this
-    val matrix = Matrix().apply { postRotate(turn.degrees.toFloat()) }
-    return Bitmap.createBitmap(this, 0, 0, width, height, matrix, false)
-}

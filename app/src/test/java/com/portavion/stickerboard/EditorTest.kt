@@ -9,34 +9,32 @@ class EditorTest {
     private val styles = listOf(Style.Original, Style.Saved, cutout, dieCut)
 
     @Test
-    fun uprightStickerWithoutASavedLookWritesAnythingButTheOriginal() {
+    fun uneditedPhotoWithoutASavedLookWritesAnythingButTheOriginal() {
         val expected = mapOf(
             Style.Original to SaveAction.None,
-            Style.Saved to SaveAction.Write(Style.Saved, QuarterTurn.Zero),
-            cutout to SaveAction.Write(cutout, QuarterTurn.Zero),
-            dieCut to SaveAction.Write(dieCut, QuarterTurn.Zero),
+            Style.Saved to SaveAction.Write(Style.Saved),
+            cutout to SaveAction.Write(cutout),
+            dieCut to SaveAction.Write(dieCut),
         )
-        assertEquals(expected, styles.associateWith { resolveSaveAction(hasSavedLook = false, it, QuarterTurn.Zero) })
+        assertEquals(expected, styles.associateWith { resolveSaveAction(hasSavedLook = false, it, photoEdited = false) })
     }
 
     @Test
-    fun uprightStickerWithASavedLookClearsItForTheOriginal() {
+    fun uneditedPhotoWithASavedLookClearsItForTheOriginal() {
         val expected = mapOf(
             Style.Original to SaveAction.ClearLook,
             Style.Saved to SaveAction.None,
-            cutout to SaveAction.Write(cutout, QuarterTurn.Zero),
-            dieCut to SaveAction.Write(dieCut, QuarterTurn.Zero),
+            cutout to SaveAction.Write(cutout),
+            dieCut to SaveAction.Write(dieCut),
         )
-        assertEquals(expected, styles.associateWith { resolveSaveAction(hasSavedLook = true, it, QuarterTurn.Zero) })
+        assertEquals(expected, styles.associateWith { resolveSaveAction(hasSavedLook = true, it, photoEdited = false) })
     }
 
     @Test
-    fun turnedStickerIsAlwaysWritten() {
+    fun editedPhotoIsAlwaysWritten() {
         for (hasSavedLook in listOf(false, true)) {
             for (style in styles) {
-                for (turn in listOf(QuarterTurn.Clockwise90, QuarterTurn.HalfTurn, QuarterTurn.CounterClockwise90)) {
-                    assertEquals(SaveAction.Write(style, turn), resolveSaveAction(hasSavedLook, style, turn))
-                }
+                assertEquals(SaveAction.Write(style), resolveSaveAction(hasSavedLook, style, photoEdited = true))
             }
         }
     }

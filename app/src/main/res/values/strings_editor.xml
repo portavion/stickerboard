@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="editor_title">Make a sticker</string>
+    <string name="editor_edit_photo">Edit photo</string>
+    <string name="editor_back_to_edit">Back to Edit photo</string>
+    <string name="editor_next">Next</string>
     <string name="look_save">Save</string>
     <string name="look_close">Close</string>
     <string name="editor_try_again">Try again</string>
@@ -8,6 +11,13 @@
     <string name="editor_finding">Finding the subject…</string>
     <string name="editor_rotate_left">Rotate left</string>
     <string name="editor_rotate_right">Rotate right</string>
+    <string name="editor_flip">Flip</string>
+    <string name="editor_reset">Reset</string>
+    <string name="editor_crop_size">%1$d × %2$d</string>
+    <string name="aspect_free">Free</string>
+    <string name="aspect_square">1:1</string>
+    <string name="aspect_wide">4:3</string>
+    <string name="aspect_tall">3:4</string>
     <string name="style_original">Original</string>
     <string name="look_cutout">Cutout</string>
     <string name="look_white_border">White border</string>
@@ -17,7 +27,7 @@
     <string name="look_unreadable">Couldn\'t open this image</string>
     <string name="look_unreadable_body">The file may be damaged. Delete it from your library and add it again.</string>
     <string name="look_no_subject">No clear subject</string>
-    <string name="look_no_subject_body">Try a photo where one thing stands out from the background.</string>
+    <string name="look_no_subject_body">Crop closer to one thing, or try a photo where it stands out from the background.</string>
     <string name="look_crashed">Couldn\'t cut out this photo</string>
     <string name="look_crashed_body">Something went wrong while cutting it out. Try again.</string>
 </resources>

@@ -67,6 +67,21 @@ class LookTest {
     }
 
     @Test
+    fun flipHorizontalMirrorsEveryRow() {
+        val upright = Raster(3, 2, intArrayOf(1, 2, 3, 4, 5, 6))
+        assertEquals(Raster(3, 2, intArrayOf(3, 2, 1, 6, 5, 4)), upright.flipHorizontal())
+        assertEquals(upright, upright.flipHorizontal().flipHorizontal())
+    }
+
+    @Test
+    fun cropKeepsOnlyThePixelsInsideTheRect() {
+        val upright = Raster(4, 3, IntArray(12) { it })
+        assertEquals(Raster(2, 2, intArrayOf(5, 6, 9, 10)), upright.crop(1, 1, 2, 2))
+        assertEquals(Raster(1, 3, intArrayOf(3, 7, 11)), upright.crop(3, 0, 1, 3))
+        assertEquals(upright, upright.crop(0, 0, 4, 3))
+    }
+
+    @Test
     fun lookAllContainsEveryLookAfterAccessingDieCutFirst() {
         assertEquals(listOf(Look.Cutout, Look.DieCut), Look.all)
     }
