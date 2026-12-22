@@ -3,6 +3,7 @@ package com.portavion.stickerboard
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.ExifInterface
 import android.net.Uri
 import androidx.compose.foundation.Image
 import androidx.compose.runtime.Composable
@@ -307,6 +308,10 @@ class StickerStore(private val root: File, private val scratch: File) {
         private var n = 0
             get() = field++
 
+        /**
+         * Decodes [image] upright, halved until both sides fit [maxPx]. Phone cameras save a portrait
+         * JPEG sideways with an EXIF tag, and [BitmapFactory] ignores that tag.
+         */
         fun decode(image: ImageFile, maxPx: Int = 256): Bitmap? {
             val path = image.file.absolutePath
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -315,10 +320,18 @@ class StickerStore(private val root: File, private val scratch: File) {
             val h = bounds.outHeight.coerceAtLeast(1)
             var sample = 1
             while (w / sample > maxPx || h / sample > maxPx) sample *= 2
-            return BitmapFactory.decodeFile(
+            val stored = BitmapFactory.decodeFile(
                 path,
                 BitmapFactory.Options().apply { inSampleSize = sample }
-            )
+            ) ?: return null
+            if (image.format != ImageFormat.JPEG) return stored
+            val tag = try {
+                ExifInterface(path)
+                    .getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+            } catch (_: IOException) {
+                return stored
+            }
+            return stored.applyOrientation(Orientation.fromExif(tag))
         }
     }
 }
