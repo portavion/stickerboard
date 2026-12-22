@@ -32,4 +32,90 @@ class LookTest {
         assertEquals(0, cutout.alpha(0))
         assertEquals(0, die.alpha(0))
     }
+
+    @Test
+    fun fourQuarterTurnsEitherWayComeBackToZero() {
+        val right = generateSequence(QuarterTurn.Zero) { it.clockwise() }.take(5).map { it.degrees }.toList()
+        val left = generateSequence(QuarterTurn.Zero) { it.counterClockwise() }.take(5).map { it.degrees }.toList()
+        assertEquals(listOf(0, 90, 180, 270, 0), right)
+        assertEquals(listOf(0, 270, 180, 90, 0), left)
+    }
+
+    @Test
+    fun oppositeQuarterTurnsCancelOut() {
+        QuarterTurn.entries.forEach { turn ->
+            assertEquals(turn, turn.clockwise().counterClockwise())
+            assertEquals(turn, turn.counterClockwise().clockwise())
+        }
+    }
+
+    @Test
+    fun rotateMovesEveryPixelClockwise() {
+        val upright = Raster(2, 3, intArrayOf(1, 2, 3, 4, 5, 6))
+        assertEquals(upright, upright.rotate(QuarterTurn.Zero))
+        assertEquals(Raster(3, 2, intArrayOf(5, 3, 1, 6, 4, 2)), upright.rotate(QuarterTurn.Clockwise90))
+        assertEquals(Raster(2, 3, intArrayOf(6, 5, 4, 3, 2, 1)), upright.rotate(QuarterTurn.HalfTurn))
+        assertEquals(Raster(3, 2, intArrayOf(2, 4, 6, 1, 3, 5)), upright.rotate(QuarterTurn.CounterClockwise90))
+    }
+
+    @Test
+    fun rotationsUndoEachOther() {
+        val upright = Raster(2, 3, intArrayOf(1, 2, 3, 4, 5, 6))
+        val right = QuarterTurn.Clockwise90
+        assertEquals(upright, upright.rotate(right).rotate(right).rotate(right).rotate(right))
+        assertEquals(upright, upright.rotate(right).rotate(QuarterTurn.CounterClockwise90))
+    }
+
+    @Test
+    fun lookAllContainsEveryLookAfterAccessingDieCutFirst() {
+        assertEquals(listOf(Look.Cutout, Look.DieCut), Look.all)
+    }
+
+    @Test
+    fun dieCutShadowFallsDownwardAtEveryTurn() {
+        val body = 0xFF2020FF.toInt()
+        val corner = 0xFFFF2020.toInt()
+        val cut = Raster.filled(40, 20, body).withRect(0, 0, 1, 1, corner)
+        val topBorderInset = 6
+        val sideShadowInset = 8
+        val bottomShadowInset = 11
+        val expected = mapOf(
+            QuarterTurn.Zero to Placed(
+                width = 40 + 2 * sideShadowInset,
+                height = 20 + topBorderInset + bottomShadowInset,
+                cornerX = sideShadowInset,
+                cornerY = topBorderInset,
+            ),
+            QuarterTurn.Clockwise90 to Placed(
+                width = 20 + 2 * sideShadowInset,
+                height = 40 + topBorderInset + bottomShadowInset,
+                cornerX = sideShadowInset + 20 - 1,
+                cornerY = topBorderInset,
+            ),
+            QuarterTurn.HalfTurn to Placed(
+                width = 40 + 2 * sideShadowInset,
+                height = 20 + topBorderInset + bottomShadowInset,
+                cornerX = sideShadowInset + 40 - 1,
+                cornerY = topBorderInset + 20 - 1,
+            ),
+            QuarterTurn.CounterClockwise90 to Placed(
+                width = 20 + 2 * sideShadowInset,
+                height = 40 + topBorderInset + bottomShadowInset,
+                cornerX = sideShadowInset,
+                cornerY = topBorderInset + 40 - 1,
+            ),
+        )
+        QuarterTurn.entries.forEach { turn ->
+            val out = Look.DieCut.render(cut, turn)
+            val at = out.argb.indexOf(corner)
+            assertEquals("$turn", expected[turn], Placed(out.width, out.height, at % out.width, at / out.width))
+            val top = out.argb[out.index(out.width / 2, 0)]
+            val bottom = out.argb[out.index(out.width / 2, out.height - 1)]
+            assertEquals("$turn top edge is border", 0xFFFFFF, top and 0xFFFFFF)
+            assertEquals("$turn bottom edge is shadow", 0x000000, bottom and 0xFFFFFF)
+            assertTrue("$turn shadow is translucent", bottom ushr 24 in 1..254)
+        }
+    }
+
+    private data class Placed(val width: Int, val height: Int, val cornerX: Int, val cornerY: Int)
 }
