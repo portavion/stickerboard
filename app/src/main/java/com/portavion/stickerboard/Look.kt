@@ -82,6 +82,12 @@ class Raster(val width: Int, val height: Int, val argb: IntArray) {
         QuarterTurn.CounterClockwise90 -> remap(height, width) { x, y -> index(width - 1 - y, x) }
     }
 
+    /** These pixels mirrored left to right. */
+    fun flipHorizontal(): Raster = remap(width, height) { x, y -> index(width - 1 - x, y) }
+
+    /** The [w] by [h] pixels whose top left corner is at [x], [y]. */
+    fun crop(x: Int, y: Int, w: Int, h: Int): Raster = remap(w, h) { cx, cy -> index(x + cx, y + cy) }
+
     private inline fun remap(w: Int, h: Int, source: (x: Int, y: Int) -> Int): Raster =
         Raster(w, h, IntArray(w * h) { i -> argb[source(i % w, i / w)] })
 }
