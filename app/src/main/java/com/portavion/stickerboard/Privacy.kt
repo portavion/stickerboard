@@ -201,10 +201,8 @@ internal val stickerboardPolicy = PolicyDoc(
         Section(
             "The cutout tool",
             listOf(
-                Block.Para("Cutouts run on your device, with Google's ML Kit subject segmentation."),
-                Block.Para("The first cutout may make Google Play services download the segmentation model to your phone."),
-                Block.Para("That download follows Google's privacy policy. It carries no sticker of yours."),
-                Block.Para("Your image is never sent anywhere for this. The pixels go from stickerboard's folder to on-device code and back."),
+                Block.Para("Cutouts run completely offline on your device using a bundled open-source segmentation model."),
+                Block.Para("Nothing is downloaded at runtime and your image is never sent anywhere. The pixels go from stickerboard's folder to on-device code and back."),
             ),
         ),
         Section(

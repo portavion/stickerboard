@@ -17,9 +17,9 @@ class PrivacyClaimsTest {
     }
 
     @Test
-    fun footprintPresentIsMlKitOnly() {
+    fun footprintHasNoThirdPartySdks() {
         val observed = Footprint.observe(manifestFile(), javaClass.classLoader!!)
         assertEquals(emptySet<String>(), observed.permissions)
-        assertEquals(setOf(Sdk.MlKitSubjectSegmentation), observed.present)
+        assertEquals(emptySet<Sdk>(), observed.present)
     }
 }

@@ -112,34 +112,59 @@ sealed interface Look {
 
         override fun render(cut: Raster): Raster {
             val r = borderRadius(cut.width, cut.height)
+            val tight = cut.cropToAlpha()
+            if (tight.width == 1 && tight.height == 1 && tight.alpha(0) == 0) return tight
             val shadowDy = shadowDy(r)
             val shadowSoft = shadowSoft(r)
-            val pad = r + shadowDy + shadowSoft
-            val w = cut.width + 2 * pad
-            val h = cut.height + 2 * pad
+            val padX = r + shadowSoft + 1
+            val padTop = r + 1
+            val padBottom = r + shadowDy + shadowSoft + 1
+            val w = tight.width + 2 * padX
+            val h = tight.height + padTop + padBottom
             val canvas = IntArray(w * h)
-            for (y in 0 until cut.height) {
-                val srcRow = y * cut.width
-                val dstRow = (y + pad) * w + pad
-                cut.argb.copyInto(canvas, dstRow, srcRow, srcRow + cut.width)
+            for (y in 0 until tight.height) {
+                val srcRow = y * tight.width
+                val dstRow = (y + padTop) * w + padX
+                tight.argb.copyInto(canvas, dstRow, srcRow, srcRow + tight.width)
             }
-            val mask = BooleanArray(w * h) { i -> (canvas[i] ushr 24) > 127 }
-            val dist = euclideanDistanceTransform(mask, w, h)
+            val distSq = squaredEuclideanDistanceTransform(canvas, w, h)
             val out = IntArray(w * h)
             val rPlus = r + 0.5f
+            val rPlusSq = rPlus * rPlus
             val shadowReach = (r + shadowSoft).toFloat()
+            val shadowReachSq = shadowReach * shadowReach
             val soft = shadowSoft.toFloat().coerceAtLeast(1f)
-            for (i in out.indices) {
-                val y = i / w
-                val x = i - y * w
+            val invSoft = SHADOW_ALPHA / soft
+            for (y in 0 until h) {
+                val row = y * w
                 val sy = y - shadowDy
-                val shadowDist = if (sy in 0 until h) dist[sy * w + x] else Float.POSITIVE_INFINITY
-                val borderA = (rPlus - dist[i]).coerceIn(0f, 1f)
-                val shadowA = SHADOW_ALPHA *
-                    ((shadowReach - shadowDist).coerceIn(0f, soft) / soft)
-                val shadow = alphaColor(0x000000, shadowA)
-                val border = alphaColor(0xFFFFFF, borderA)
-                out[i] = srcOver(canvas[i], srcOver(border, shadow))
+                val sRow = if (sy in 0 until h) sy * w else -1
+                for (x in 0 until w) {
+                    val i = row + x
+                    val fg = canvas[i]
+                    val fgA = fg ushr 24
+                    if (fgA == 255) {
+                        out[i] = fg
+                        continue
+                    }
+                    val dSq = distSq[i]
+                    val sdSq = if (sRow >= 0) distSq[sRow + x] else EDT_INF
+                    val hasBorder = dSq < rPlusSq
+                    val hasShadow = sdSq < shadowReachSq
+                    if (!hasBorder && !hasShadow) {
+                        out[i] = fg
+                        continue
+                    }
+                    val border = if (hasBorder) {
+                        val borderA = (rPlus - sqrt(dSq.toFloat())).coerceIn(0f, 1f)
+                        alphaColor(0xFFFFFF, borderA)
+                    } else 0
+                    val shadow = if (hasShadow) {
+                        val shadowA = invSoft * (shadowReach - sqrt(sdSq.toFloat())).coerceIn(0f, soft)
+                        alphaColor(0x000000, shadowA)
+                    } else 0
+                    out[i] = srcOver(fg, srcOver(border, shadow))
+                }
             }
             return Raster(w, h, out).cropToAlpha()
         }
@@ -149,6 +174,8 @@ sealed interface Look {
         val all: List<Look> get() = listOf(Cutout, DieCut)
     }
 }
+
+private const val EDT_INF = 1 shl 28
 
 private fun alphaColor(rgb: Int, alpha: Float): Int {
     val a = (alpha * 255f).toInt().coerceIn(0, 255)
@@ -165,71 +192,113 @@ private fun srcOver(src: Int, dst: Int): Int {
     val inv = 255 - sa
     val outA = sa + (da * inv + 127) / 255
     if (outA == 0) return 0
-    fun ch(shift: Int): Int {
-        val sc = (src ushr shift) and 0xFF
-        val dc = (dst ushr shift) and 0xFF
-        return (sc * sa + dc * da * inv / 255 + outA / 2) / outA
-    }
-    return (outA shl 24) or (ch(16) shl 16) or (ch(8) shl 8) or ch(0)
+    val daInv = da * inv
+    val half = outA / 2
+    val sr = (src ushr 16) and 0xFF
+    val sg = (src ushr 8) and 0xFF
+    val sb = src and 0xFF
+    val dr = (dst ushr 16) and 0xFF
+    val dg = (dst ushr 8) and 0xFF
+    val db = dst and 0xFF
+    val r = (sr * sa + dr * daInv / 255 + half) / outA
+    val g = (sg * sa + dg * daInv / 255 + half) / outA
+    val b = (sb * sa + db * daInv / 255 + half) / outA
+    return (outA shl 24) or (r shl 16) or (g shl 8) or b
 }
 
-private fun euclideanDistanceTransform(mask: BooleanArray, width: Int, height: Int): FloatArray {
-    val inf = 1e20
+private fun squaredEuclideanDistanceTransform(canvas: IntArray, width: Int, height: Int): IntArray {
     val n = width * height
-    val f = DoubleArray(n) { i -> if (mask[i]) 0.0 else inf }
-    val rowOut = DoubleArray(width)
-    val colIn = DoubleArray(height)
-    val colOut = DoubleArray(height)
-    val vRow = IntArray(width)
-    val zRow = DoubleArray(width + 1)
-    val vCol = IntArray(height)
-    val zCol = DoubleArray(height + 1)
+    val rowDistSq = IntArray(n)
+    val maxRowDist = width + height
     for (y in 0 until height) {
         val row = y * width
-        edt1d(f, row, width, rowOut, vRow, zRow, inf)
-        for (x in 0 until width) f[row + x] = rowOut[x]
-    }
-    for (x in 0 until width) {
-        for (y in 0 until height) colIn[y] = f[y * width + x]
-        edt1d(colIn, 0, height, colOut, vCol, zCol, inf)
-        for (y in 0 until height) f[y * width + x] = colOut[y]
-    }
-    return FloatArray(n) { i -> sqrt(f[i]).toFloat() }
-}
-
-private fun edt1d(
-    f: DoubleArray,
-    offset: Int,
-    n: Int,
-    out: DoubleArray,
-    v: IntArray,
-    z: DoubleArray,
-    inf: Double,
-) {
-    var k = 0
-    v[0] = 0
-    z[0] = -inf
-    z[1] = inf
-    fun s(q: Int, p: Int): Double {
-        val fq = f[offset + q]
-        val fp = f[offset + p]
-        return ((fq + q.toDouble() * q) - (fp + p.toDouble() * p)) / (2.0 * (q - p))
-    }
-    for (q in 1 until n) {
-        var s = s(q, v[k])
-        while (s <= z[k]) {
-            k--
-            s = s(q, v[k])
+        var d = maxRowDist
+        for (x in 0 until width) {
+            if ((canvas[row + x] ushr 24) > 127) d = 0 else d++
+            rowDistSq[row + x] = d
         }
-        k++
-        v[k] = q
-        z[k] = s
-        z[k + 1] = inf
+        d = maxRowDist
+        for (x in width - 1 downTo 0) {
+            val cur = rowDistSq[row + x]
+            if (cur == 0) {
+                d = 0
+            } else {
+                d++
+                val best = if (d < cur) d else cur
+                rowDistSq[row + x] = if (best >= maxRowDist) EDT_INF else best * best
+            }
+        }
     }
-    k = 0
-    for (q in 0 until n) {
-        while (z[k + 1] < q) k++
-        val dx = (q - v[k]).toDouble()
-        out[q] = dx * dx + f[offset + v[k]]
+    val tileW = 32
+    val strip = IntArray(tileW * height)
+    val stripOut = IntArray(tileW * height)
+    val v = IntArray(height)
+    val z = FloatArray(height + 1)
+    var x0 = 0
+    while (x0 < width) {
+        val cols = minOf(tileW, width - x0)
+        for (y in 0 until height) {
+            val srcRow = y * width + x0
+            for (c in 0 until cols) {
+                strip[c * height + y] = rowDistSq[srcRow + c]
+            }
+        }
+        for (c in 0 until cols) {
+            val colOff = c * height
+            var anyFinite = false
+            for (y in 0 until height) {
+                if (strip[colOff + y] < EDT_INF) {
+                    anyFinite = true
+                    break
+                }
+            }
+            if (!anyFinite) {
+                stripOut.fill(EDT_INF, colOff, colOff + height)
+                continue
+            }
+            var k = 0
+            v[0] = 0
+            z[0] = Float.NEGATIVE_INFINITY
+            z[1] = Float.POSITIVE_INFINITY
+            for (q in 1 until height) {
+                val fq = strip[colOff + q]
+                if (fq >= EDT_INF) continue
+                val qq = q * q
+                var p = v[k]
+                var fp = strip[colOff + p]
+                var s = if (fp >= EDT_INF) Float.NEGATIVE_INFINITY else ((fq + qq) - (fp + p * p)) / (2f * (q - p))
+                while (k > 0 && s <= z[k]) {
+                    k--
+                    p = v[k]
+                    fp = strip[colOff + p]
+                    s = if (fp >= EDT_INF) Float.NEGATIVE_INFINITY else ((fq + qq) - (fp + p * p)) / (2f * (q - p))
+                }
+                if (k == 0 && fp >= EDT_INF) {
+                    v[0] = q
+                    z[0] = Float.NEGATIVE_INFINITY
+                    z[1] = Float.POSITIVE_INFINITY
+                } else {
+                    k++
+                    v[k] = q
+                    z[k] = s
+                    z[k + 1] = Float.POSITIVE_INFINITY
+                }
+            }
+            var idx = 0
+            for (q in 0 until height) {
+                while (z[idx + 1] < q) idx++
+                val best = v[idx]
+                val dy = q - best
+                stripOut[colOff + q] = dy * dy + strip[colOff + best]
+            }
+        }
+        for (y in 0 until height) {
+            val dstRow = y * width + x0
+            for (c in 0 until cols) {
+                rowDistSq[dstRow + c] = stripOut[c * height + y]
+            }
+        }
+        x0 += tileW
     }
+    return rowDistSq
 }
