@@ -36,7 +36,6 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.colorResource
@@ -112,13 +111,13 @@ fun CropStage(
                     }
                     try {
                         dragging = true
-                        val first = awaitTouchSlopOrCancellation(down.id) { change, overSlop ->
+                        val first = awaitTouchSlopOrCancellation(down.id) { change, _ ->
                             change.consume()
-                            moved = overSlop
                         } ?: return@awaitEachGesture
+                        moved = first.position - down.position
                         report()
                         drag(first.id) { change ->
-                            moved += change.positionChange()
+                            moved = change.position - down.position
                             change.consume()
                             report()
                         }
