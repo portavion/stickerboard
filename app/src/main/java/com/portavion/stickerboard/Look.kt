@@ -2,6 +2,20 @@ package com.portavion.stickerboard
 
 import kotlin.math.sqrt
 
+/** How far a sticker is turned clockwise from its original, in quarter turns. */
+enum class QuarterTurn(val degrees: Int) {
+    Zero(0),
+    Clockwise90(90),
+    HalfTurn(180),
+    CounterClockwise90(270);
+
+    /** This turn plus one more quarter to the right. */
+    fun clockwise(): QuarterTurn = entries[(ordinal + 1) % entries.size]
+
+    /** This turn plus one more quarter to the left. */
+    fun counterClockwise(): QuarterTurn = entries[(ordinal + entries.size - 1) % entries.size]
+}
+
 class Raster(val width: Int, val height: Int, val argb: IntArray) {
     init {
         require(argb.size == width * height)
@@ -59,10 +73,24 @@ class Raster(val width: Int, val height: Int, val argb: IntArray) {
         }
         return Raster(w, h, next)
     }
+
+    /** These pixels turned by [turn]. A quarter turn swaps width and height. */
+    fun rotate(turn: QuarterTurn): Raster = when (turn) {
+        QuarterTurn.Zero -> this
+        QuarterTurn.Clockwise90 -> remap(height, width) { x, y -> index(y, height - 1 - x) }
+        QuarterTurn.HalfTurn -> remap(width, height) { x, y -> index(width - 1 - x, height - 1 - y) }
+        QuarterTurn.CounterClockwise90 -> remap(height, width) { x, y -> index(width - 1 - y, x) }
+    }
+
+    private inline fun remap(w: Int, h: Int, source: (x: Int, y: Int) -> Int): Raster =
+        Raster(w, h, IntArray(w * h) { i -> argb[source(i % w, i / w)] })
 }
 
 sealed interface Look {
     fun render(cut: Raster): Raster
+
+    /** Renders [cut] turned by [turn]. The cut turns first, so a drop shadow still falls downward. */
+    fun render(cut: Raster, turn: QuarterTurn): Raster = render(cut.rotate(turn))
 
     data object Cutout : Look {
         override fun render(cut: Raster): Raster = cut.cropToAlpha()
@@ -118,7 +146,7 @@ sealed interface Look {
     }
 
     companion object {
-        val all: List<Look> = listOf(Cutout, DieCut)
+        val all: List<Look> get() = listOf(Cutout, DieCut)
     }
 }
 
