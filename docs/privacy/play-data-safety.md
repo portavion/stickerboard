@@ -11,10 +11,11 @@ https://sticker.portavion.net/privacy/
 
 ## SDKs present
 
-- ML Kit subject segmentation runs on the device. Play services may download the model. stickerboard uploads nothing.
+- none
 
 ## SDKs absent
 
+- not in this APK. ML Kit subject segmentation runs on the device. Play services may download the model. stickerboard uploads nothing.
 - not in this APK. Firebase Analytics collects app interaction and device identifiers.
 - not in this APK. Crashlytics collects crash logs and device identifiers.
 - not in this APK. Play Billing handles purchases. Google processes payment data.

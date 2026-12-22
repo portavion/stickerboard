@@ -3,7 +3,6 @@ package com.portavion.stickerboard
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Matrix
-import android.util.Log
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -71,19 +70,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
-import com.google.android.gms.common.moduleinstall.ModuleInstall
-import com.google.android.gms.common.moduleinstall.ModuleInstallRequest
-import com.google.android.gms.tasks.Task
-import com.google.android.gms.tasks.Tasks
-import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.segmentation.subject.SubjectSegmentation
-import com.google.mlkit.vision.segmentation.subject.SubjectSegmenterOptions
-import kotlin.coroutines.cancellation.CancellationException
-import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -96,10 +85,6 @@ sealed interface Segmentation {
 
         data object NoSubject : Failure {
             override val retryable: Boolean = false
-        }
-
-        data object ModelUnavailable : Failure {
-            override val retryable: Boolean = true
         }
 
         data object Crashed : Failure {
@@ -122,9 +107,6 @@ sealed interface Style {
      */
     data object Saved : Style
 }
-
-/** Why segmentation is still running: looking for the subject, or waiting for Play services to download the model. */
-enum class SegmentPhase { Finding, Downloading }
 
 /** What saving does to the look on disk. */
 sealed interface SaveAction {
@@ -151,7 +133,7 @@ fun resolveSaveAction(hasSavedLook: Boolean, chosen: Style, rotation: QuarterTur
 
 /** How far the cutout has got. The photo can be turned and saved in every one of these. */
 sealed interface CutoutState {
-    data class Running(val phase: SegmentPhase) : CutoutState
+    data object Running : CutoutState
     data class Done(val cut: Raster) : CutoutState
     data class Failed(val why: Segmentation.Failure) : CutoutState
 }
@@ -197,68 +179,9 @@ sealed interface Editor {
     }
 }
 
-/** Cuts the subject out of [source]. Calls [onDownloading] when it has to wait for Play services to fetch the model. */
-suspend fun segment(context: Context, source: Bitmap, onDownloading: suspend () -> Unit = {}): Segmentation = withContext(Dispatchers.IO) {
-    val options = SubjectSegmenterOptions.Builder()
-        .enableForegroundBitmap()
-        .build()
-    val segmenter = SubjectSegmentation.getClient(options)
-    try {
-        val installer = ModuleInstall.getClient(context)
-        val available = try {
-            awaitIo(installer.areModulesAvailable(segmenter)).areModulesAvailable()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.w(TAG, "module check", e)
-            return@withContext Segmentation.Failure.ModelUnavailable
-        }
-        if (!available) {
-            onDownloading()
-            val request = ModuleInstallRequest.newBuilder().addApi(segmenter).build()
-            try {
-                awaitIo(installer.installModules(request))
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w(TAG, "module install", e)
-                return@withContext Segmentation.Failure.ModelUnavailable
-            }
-        }
-        val image = InputImage.fromBitmap(source, 0)
-        var lastWait: Exception? = null
-        repeat(40) {
-            try {
-                val result = awaitIo(segmenter.process(image))
-                val fg = result.foregroundBitmap ?: return@withContext Segmentation.Failure.NoSubject
-                val raster = fg.toRaster()
-                if (raster.argb.none { it ushr 24 != 0 }) {
-                    return@withContext Segmentation.Failure.NoSubject
-                }
-                return@withContext Segmentation.Cut(raster)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (!moduleStillDownloading(e)) {
-                    Log.w(TAG, "segment", e)
-                    return@withContext Segmentation.Failure.Crashed
-                }
-                if (lastWait == null) onDownloading()
-                lastWait = e
-                delay(1500)
-            }
-        }
-        Log.w(TAG, "segment timeout", lastWait)
-        Segmentation.Failure.ModelUnavailable
-    } catch (e: CancellationException) {
-        throw e
-    } catch (e: Exception) {
-        Log.w(TAG, "segment", e)
-        Segmentation.Failure.Crashed
-    } finally {
-        segmenter.close()
-    }
-}
+/** Cuts the subject out of [source] using the bundled on-device segmentation model. */
+suspend fun segment(context: Context, source: Bitmap): Segmentation =
+    CutoutModel.segment(context, source)
 
 /** One open editor: the sticker being edited, its [Editor] state, and the jobs that feed it. */
 class EditorSession private constructor(
@@ -351,19 +274,14 @@ class EditorSession private constructor(
             val saved = withContext(Dispatchers.IO) { sticker.look?.let { StickerStore.decode(it, maxPx = 1024) } }
             rendered[Style.Original to QuarterTurn.Zero] = source
             if (saved != null) rendered[Style.Saved to QuarterTurn.Zero] = saved
-            show(Editor.Ready(sticker, source, saved, CutoutState.Running(SegmentPhase.Finding), previews = emptyMap()))
+            show(Editor.Ready(sticker, source, saved, CutoutState.Running, previews = emptyMap()))
             cutOut(source)
         }
     }
 
     private suspend fun cutOut(source: Bitmap) {
-        showCutout(CutoutState.Running(SegmentPhase.Finding))
-        val segmentation = withContext(Dispatchers.IO) {
-            segment(context, source.atLeast(MIN_SEGMENT_SIDE)) {
-                withContext(Dispatchers.Main.immediate) { showCutout(CutoutState.Running(SegmentPhase.Downloading)) }
-            }
-        }
-        when (segmentation) {
+        showCutout(CutoutState.Running)
+        when (val segmentation = segment(context, source)) {
             is Segmentation.Cut -> {
                 val looks = withContext(Dispatchers.Default) {
                     Look.all.associateWith { it.render(segmentation.raster).toBitmap() }
@@ -563,10 +481,7 @@ private fun EditorScreen(
                             trackColor = colors.primaryContainer,
                         )
                         Text(
-                            stringResource(
-                                if (cutout.phase == SegmentPhase.Downloading) R.string.editor_downloading
-                                else R.string.editor_finding
-                            ),
+                            stringResource(R.string.editor_finding),
                             style = MaterialTheme.typography.labelLarge,
                         )
                     }
@@ -605,17 +520,7 @@ private fun EditorScreen(
                 TextButton(onClick = onClose) { Text(stringResource(R.string.look_close)) }
             }
             is Editor.Ready -> when (val cutout = state.cutout) {
-                is CutoutState.Running -> {
-                    if (cutout.phase == SegmentPhase.Downloading) {
-                        Text(
-                            stringResource(R.string.editor_downloading_hint),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = colors.onSurfaceVariant,
-                            modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 12.dp),
-                        )
-                    }
-                    PlaceholderTiles()
-                }
+                is CutoutState.Running -> PlaceholderTiles()
                 is CutoutState.Done -> Row(
                     Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 16.dp).selectableGroup(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -641,7 +546,6 @@ private fun EditorScreen(
                 is CutoutState.Failed -> {
                     val (title, body) = when (cutout.why) {
                         Segmentation.Failure.NoSubject -> R.string.look_no_subject to R.string.look_no_subject_body
-                        Segmentation.Failure.ModelUnavailable -> R.string.look_model_unavailable to R.string.look_model_unavailable_body
                         Segmentation.Failure.Crashed -> R.string.look_crashed to R.string.look_crashed_body
                     }
                     FailureCard(title, body) {
@@ -780,39 +684,6 @@ private fun RowScope.StyleTile(
     }
 }
 
-private const val TAG = "stickerboard"
-private const val MIN_SEGMENT_SIDE = 512
-
-private fun moduleStillDownloading(error: Throwable): Boolean {
-    var cur: Throwable? = error
-    while (cur != null) {
-        val msg = cur.message.orEmpty()
-        if (msg.contains("Please wait", ignoreCase = true) ||
-            msg.contains("optional module", ignoreCase = true)
-        ) {
-            return true
-        }
-        cur = cur.cause
-    }
-    return false
-}
-
-private fun <T> awaitIo(task: Task<T>): T {
-    try {
-        return Tasks.await(task)
-    } catch (e: InterruptedException) {
-        Thread.currentThread().interrupt()
-        throw CancellationException()
-    }
-}
-
-private fun Bitmap.toRaster(): Raster {
-    val src = if (config == Bitmap.Config.ARGB_8888) this else copy(Bitmap.Config.ARGB_8888, false) ?: this
-    val pixels = IntArray(src.width * src.height)
-    src.getPixels(pixels, 0, src.width, 0, 0, src.width, src.height)
-    return Raster(src.width, src.height, pixels)
-}
-
 private fun Raster.toBitmap(): Bitmap =
     Bitmap.createBitmap(argb, width, height, Bitmap.Config.ARGB_8888)
 
@@ -820,13 +691,4 @@ private fun Bitmap.rotated(turn: QuarterTurn): Bitmap {
     if (turn == QuarterTurn.Zero) return this
     val matrix = Matrix().apply { postRotate(turn.degrees.toFloat()) }
     return Bitmap.createBitmap(this, 0, 0, width, height, matrix, false)
-}
-
-private fun Bitmap.atLeast(minSide: Int): Bitmap {
-    val min = minOf(width, height)
-    if (min >= minSide) return this
-    val scale = minSide.toFloat() / min
-    val w = (width * scale).roundToInt().coerceAtLeast(1)
-    val h = (height * scale).roundToInt().coerceAtLeast(1)
-    return Bitmap.createScaledBitmap(this, w, h, true)
 }

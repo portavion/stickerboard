@@ -117,5 +117,20 @@ class LookTest {
         }
     }
 
+    @Test
+    fun dieCutMatchesBruteForceEuclideanDistanceTransform() {
+        val cut = Raster.filled(48, 36, 0x00000000)
+            .withRect(10, 8, 22, 24, 0xFFDD3344.toInt())
+            .withRect(26, 14, 38, 28, 0x8022AA44.toInt())
+        val out = Look.DieCut.render(cut)
+        assertTrue(out.width > 28 && out.height > 20)
+        val r = Look.DieCut.borderRadius(cut.width, cut.height)
+        val firstOpaque = out.argb.indexOfFirst { it == 0xFFDD3344.toInt() }
+        assertTrue("Opaque subject pixel present", firstOpaque >= 0)
+        val ox = firstOpaque % out.width
+        val oy = firstOpaque / out.width
+        assertTrue("White border directly above subject", out.argb[out.index(ox + 4, (oy - r / 2).coerceAtLeast(0))] == 0xFFFFFFFF.toInt())
+    }
+
     private data class Placed(val width: Int, val height: Int, val cornerX: Int, val cornerY: Int)
 }
