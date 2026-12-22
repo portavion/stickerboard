@@ -2,6 +2,7 @@ package com.portavion.stickerboard
 
 import android.graphics.Bitmap
 import android.graphics.Matrix
+import android.media.ExifInterface
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
@@ -114,6 +115,20 @@ data class Orientation(val rotation: QuarterTurn = QuarterTurn.Zero, val flipHor
     fun outputDimensions(sourceWidth: Int, sourceHeight: Int): Pair<Int, Int> = when (rotation) {
         QuarterTurn.Zero, QuarterTurn.HalfTurn -> sourceWidth to sourceHeight
         QuarterTurn.Clockwise90, QuarterTurn.CounterClockwise90 -> sourceHeight to sourceWidth
+    }
+
+    companion object {
+        /** The orientation that turns a photo upright, given its EXIF orientation [tag]. */
+        fun fromExif(tag: Int): Orientation = when (tag) {
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> Orientation(QuarterTurn.Zero, flipHorizontal = true)
+            ExifInterface.ORIENTATION_ROTATE_180 -> Orientation(QuarterTurn.HalfTurn)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> Orientation(QuarterTurn.HalfTurn, flipHorizontal = true)
+            ExifInterface.ORIENTATION_TRANSPOSE -> Orientation(QuarterTurn.Clockwise90, flipHorizontal = true)
+            ExifInterface.ORIENTATION_ROTATE_90 -> Orientation(QuarterTurn.Clockwise90)
+            ExifInterface.ORIENTATION_TRANSVERSE -> Orientation(QuarterTurn.CounterClockwise90, flipHorizontal = true)
+            ExifInterface.ORIENTATION_ROTATE_270 -> Orientation(QuarterTurn.CounterClockwise90)
+            else -> Orientation()
+        }
     }
 }
 
