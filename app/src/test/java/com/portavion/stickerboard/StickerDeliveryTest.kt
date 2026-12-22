@@ -1,0 +1,205 @@
+package com.portavion.stickerboard
+
+import java.io.File
+import java.util.zip.ZipInputStream
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class StickerDeliveryTest {
+    @get:Rule val tmp = TemporaryFolder()
+
+    @Test
+    fun whatsappGets512SquareWastickerBeforePngFallback() {
+        val plans = negotiateDelivery(
+            sourceFormat = ImageFormat.PNG,
+            isAnimatedWebp = false,
+            acceptedMimeTypes = arrayOf("image/gif", "image/jpeg", "image/png", "image/webp.wasticker"),
+            targetPackage = "com.whatsapp",
+        )
+        assertEquals(
+            listOf(
+                DeliveryPlan(DeliveryVariant.WhatsAppWebp, MIME_WASTICKER),
+                DeliveryPlan(DeliveryVariant.Original, MIME_PNG),
+            ),
+            plans,
+        )
+    }
+
+    @Test
+    fun telegramWildcardNeverTriggersWastickerAndUsesFitWebp512() {
+        val plans = negotiateDelivery(
+            sourceFormat = ImageFormat.PNG,
+            isAnimatedWebp = false,
+            acceptedMimeTypes = arrayOf("image/gif", "image/*", "image/jpg", "image/png", "image/webp"),
+            targetPackage = "org.telegram.messenger",
+        )
+        assertEquals(
+            listOf(
+                DeliveryPlan(DeliveryVariant.FitWebp512, MIME_WEBP),
+                DeliveryPlan(DeliveryVariant.Original, MIME_PNG),
+            ),
+            plans,
+        )
+    }
+
+    @Test
+    fun messengerGets512SquareWebpWhenWebpAccepted() {
+        for (pkg in listOf("com.facebook.orca", "com.facebook.mlite")) {
+            val plans = negotiateDelivery(
+                sourceFormat = ImageFormat.PNG,
+                isAnimatedWebp = false,
+                acceptedMimeTypes = arrayOf("image/png", "image/gif", "image/jpeg", "image/webp"),
+                targetPackage = pkg,
+            )
+            assertEquals(
+                pkg,
+                listOf(
+                    DeliveryPlan(DeliveryVariant.SquareWebp512, MIME_WEBP),
+                    DeliveryPlan(DeliveryVariant.Original, MIME_PNG),
+                ),
+                plans,
+            )
+        }
+    }
+
+    @Test
+    fun messengerWithoutWebpFallsBackToPng() {
+        val plans = negotiateDelivery(
+            sourceFormat = ImageFormat.PNG,
+            isAnimatedWebp = false,
+            acceptedMimeTypes = arrayOf("image/png", "image/jpeg", "image/gif"),
+            targetPackage = "com.facebook.orca",
+        )
+        assertEquals(listOf(DeliveryPlan(DeliveryVariant.Original, MIME_PNG)), plans)
+    }
+
+    @Test
+    fun instagramPngOnlyTranscodesImportedWebpToPng() {
+        val plans = negotiateDelivery(
+            sourceFormat = ImageFormat.WEBP,
+            isAnimatedWebp = false,
+            acceptedMimeTypes = arrayOf("image/png", "image/jpeg", "image/gif"),
+            targetPackage = "com.instagram.android",
+        )
+        assertEquals(listOf(DeliveryPlan(DeliveryVariant.Png, MIME_PNG)), plans)
+    }
+
+    @Test
+    fun wildcardOnlyEditorGetsFitWebp512() {
+        val plans = negotiateDelivery(
+            sourceFormat = ImageFormat.PNG,
+            isAnimatedWebp = false,
+            acceptedMimeTypes = arrayOf("image/*"),
+            targetPackage = "com.portavion.stickerboard",
+        )
+        assertEquals(listOf(DeliveryPlan(DeliveryVariant.FitWebp512, MIME_WEBP)), plans)
+    }
+
+    @Test
+    fun emptyMimeTypesReturnNoPlans() {
+        assertTrue(
+            negotiateDelivery(
+                sourceFormat = ImageFormat.PNG,
+                isAnimatedWebp = false,
+                acceptedMimeTypes = emptyArray(),
+                targetPackage = "com.example.chat",
+            ).isEmpty()
+        )
+    }
+
+    @Test
+    fun gifStaysOriginalGifAndNeverTranscodesToWebp() {
+        val plans = negotiateDelivery(
+            sourceFormat = ImageFormat.GIF,
+            isAnimatedWebp = false,
+            acceptedMimeTypes = arrayOf("image/gif", "image/webp.wasticker", "image/webp"),
+            targetPackage = "com.whatsapp",
+        )
+        assertEquals(listOf(DeliveryPlan(DeliveryVariant.Original, MIME_GIF)), plans)
+    }
+
+    @Test
+    fun animatedWebpPreservesAnimationForWhatsAppAndWebpEditors() {
+        val wa = negotiateDelivery(
+            sourceFormat = ImageFormat.WEBP,
+            isAnimatedWebp = true,
+            acceptedMimeTypes = arrayOf("image/png", "image/webp.wasticker"),
+            targetPackage = "com.whatsapp",
+        )
+        assertEquals(listOf(DeliveryPlan(DeliveryVariant.WhatsAppWebp, MIME_WASTICKER)), wa)
+
+        val tg = negotiateDelivery(
+            sourceFormat = ImageFormat.WEBP,
+            isAnimatedWebp = true,
+            acceptedMimeTypes = arrayOf("image/*", "image/png", "image/webp"),
+            targetPackage = "org.telegram.messenger",
+        )
+        assertEquals(listOf(DeliveryPlan(DeliveryVariant.Original, MIME_WEBP)), tg)
+
+        val ig = negotiateDelivery(
+            sourceFormat = ImageFormat.WEBP,
+            isAnimatedWebp = true,
+            acceptedMimeTypes = arrayOf("image/png", "image/gif"),
+            targetPackage = "com.instagram.android",
+        )
+        assertTrue(ig.isEmpty())
+    }
+
+    @Test
+    fun animatedWebpHeaderSniffingDetectsVp8xAnimFlag() {
+        assertTrue(isAnimatedWebp(vp8xHeader(flags = 0x12)))
+        assertFalse(isAnimatedWebp(vp8xHeader(flags = 0x10)))
+        assertFalse(isAnimatedWebp(byteArrayOf(0x52, 0x49, 0x46, 0x46)))
+    }
+
+    @Test
+    fun deliveryCacheIsExcludedFromBackupAndSweptOnClearAndDelete() {
+        val stickers = tmp.newFolder("stickers")
+        val scratch = tmp.newFolder("cache")
+        val store = StickerStore(root = stickers, scratch = scratch)
+        val sticker = (store.import(PNG.inputStream()) as ImportResult.Saved).sticker
+        val cacheDir = File(scratch, "stickers").apply { mkdirs() }
+        val cached = File(cacheDir, "${sticker.stem}-orig-16-0-sq512.webp").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+        val other = File(cacheDir, "other-orig-16-0-sq512.webp").apply { writeBytes(byteArrayOf(4, 5, 6)) }
+
+        val zip = tmp.newFile("backup.zip")
+        zip.outputStream().use { store.export(it) }
+        val names = buildList {
+            ZipInputStream(zip.inputStream()).use { zis ->
+                while (true) {
+                    val entry = zis.nextEntry ?: break
+                    add(entry.name)
+                }
+            }
+        }
+        assertEquals(listOf(sticker.original.file.name), names)
+
+        store.clearLook(sticker)
+        assertFalse(cached.exists())
+        assertTrue(other.exists())
+
+        cached.writeBytes(byteArrayOf(1, 2, 3))
+        store.delete(sticker)
+        assertFalse(cached.exists())
+        assertTrue(other.exists())
+    }
+
+    private fun vp8xHeader(flags: Int): ByteArray =
+        ByteArray(21).apply {
+            "RIFF".toByteArray().copyInto(this, 0)
+            "WEBP".toByteArray().copyInto(this, 8)
+            "VP8X".toByteArray().copyInto(this, 12)
+            this[20] = flags.toByte()
+        }
+
+    companion object {
+        private val PNG = byteArrayOf(
+            0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            1, 2, 3, 4, 5, 6, 7, 8,
+        )
+    }
+}

@@ -1,0 +1,186 @@
+package com.portavion.stickerboard
+
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Rect
+import android.os.Build
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.IOException
+import kotlin.math.roundToInt
+
+internal const val MIME_WASTICKER = "image/webp.wasticker"
+internal const val MIME_WEBP = "image/webp"
+internal const val MIME_PNG = "image/png"
+internal const val MIME_GIF = "image/gif"
+internal const val MIME_JPEG = "image/jpeg"
+
+internal const val STICKER_SIZE_PX = 512
+internal const val MAX_SQUARE_WEBP_BYTES = 100_000
+internal const val MAX_FIT_WEBP_BYTES = 150_000
+
+// Messenger advertises plain image/webp rather than a vendor sticker MIME, so package name is the
+// only signal that it expects a 512x512 square sticker payload.
+private val MESSENGER_PACKAGES = setOf("com.facebook.orca", "com.facebook.mlite")
+
+/** Outbound image representation derived from a sticker's stored file. */
+enum class DeliveryVariant(val tag: String, val ext: String) {
+    Original("orig", ""),
+    WhatsAppWebp("wa512", "wasticker"),
+    SquareWebp512("sq512", "webp"),
+    FitWebp512("fit512", "webp"),
+    Png("png", "png"),
+}
+
+/** A candidate representation and MIME type to commit to an editor. */
+data class DeliveryPlan(val variant: DeliveryVariant, val mime: String)
+
+/** Returns true when [header] begins with an extended WebP (`VP8X`) header with the animation bit set. */
+fun isAnimatedWebp(header: ByteArray, length: Int = header.size): Boolean {
+    if (length < 21) return false
+    val isWebp = header[0] == 'R'.code.toByte() &&
+        header[1] == 'I'.code.toByte() &&
+        header[2] == 'F'.code.toByte() &&
+        header[3] == 'F'.code.toByte() &&
+        header[8] == 'W'.code.toByte() &&
+        header[9] == 'E'.code.toByte() &&
+        header[10] == 'B'.code.toByte() &&
+        header[11] == 'P'.code.toByte()
+    val isVp8x = header[12] == 'V'.code.toByte() &&
+        header[13] == 'P'.code.toByte() &&
+        header[14] == '8'.code.toByte() &&
+        header[15] == 'X'.code.toByte()
+    return isWebp && isVp8x && (header[20].toInt() and 0x02) != 0
+}
+
+/** Reads the header of [file] and reports whether it is an animated WebP. */
+fun isAnimatedWebp(file: File): Boolean {
+    val header = ByteArray(21)
+    return try {
+        file.inputStream().use { input ->
+            var filled = 0
+            while (filled < header.size) {
+                val n = input.read(header, filled, header.size - filled)
+                if (n <= 0) break
+                filled += n
+            }
+            isAnimatedWebp(header, filled)
+        }
+    } catch (_: IOException) {
+        false
+    }
+}
+
+/**
+ * Chooses ordered delivery candidates for a sticker given the target editor's [acceptedMimeTypes]
+ * and [targetPackage]. Exact MIME matches take precedence over wildcard image types so vendor
+ * sticker types like WhatsApp's `image/webp.wasticker` are never sent to wildcard-only editors.
+ */
+fun negotiateDelivery(
+    sourceFormat: ImageFormat,
+    isAnimatedWebp: Boolean,
+    acceptedMimeTypes: Array<out String>,
+    targetPackage: String?,
+): List<DeliveryPlan> {
+    val accepted = acceptedMimeTypes.map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+    if (accepted.isEmpty()) return emptyList()
+
+    val hasWildcard = accepted.any { it == "image/*" || it == "*/*" }
+    fun hasExact(mime: String) = accepted.any { it == mime }
+    fun accepts(mime: String) = hasExact(mime) || hasWildcard
+
+    if (sourceFormat == ImageFormat.GIF) {
+        return if (accepts(MIME_GIF)) listOf(DeliveryPlan(DeliveryVariant.Original, MIME_GIF)) else emptyList()
+    }
+
+    if (sourceFormat == ImageFormat.WEBP && isAnimatedWebp) {
+        return buildList {
+            if (hasExact(MIME_WASTICKER)) add(DeliveryPlan(DeliveryVariant.WhatsAppWebp, MIME_WASTICKER))
+            if (accepts(MIME_WEBP)) add(DeliveryPlan(DeliveryVariant.Original, MIME_WEBP))
+        }
+    }
+
+    val plans = mutableListOf<DeliveryPlan>()
+    when {
+        hasExact(MIME_WASTICKER) -> plans += DeliveryPlan(DeliveryVariant.WhatsAppWebp, MIME_WASTICKER)
+        targetPackage in MESSENGER_PACKAGES && accepts(MIME_WEBP) ->
+            plans += DeliveryPlan(DeliveryVariant.SquareWebp512, MIME_WEBP)
+        hasExact(MIME_WEBP) || hasWildcard -> plans += DeliveryPlan(DeliveryVariant.FitWebp512, MIME_WEBP)
+    }
+
+    if (hasExact(MIME_PNG) || (plans.isEmpty() && accepts(MIME_PNG))) {
+        val pngVariant = if (sourceFormat == ImageFormat.PNG) DeliveryVariant.Original else DeliveryVariant.Png
+        plans += DeliveryPlan(pngVariant, MIME_PNG)
+    }
+
+    if (plans.isEmpty() && sourceFormat == ImageFormat.JPEG && (hasExact(MIME_JPEG) || hasExact("image/jpg"))) {
+        plans += DeliveryPlan(DeliveryVariant.Original, MIME_JPEG)
+    }
+
+    return plans
+}
+
+internal fun renderForVariant(source: Bitmap, variant: DeliveryVariant): Bitmap {
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    return when (variant) {
+        DeliveryVariant.WhatsAppWebp, DeliveryVariant.SquareWebp512 -> {
+            val scale = minOf(
+                STICKER_SIZE_PX.toFloat() / source.width,
+                STICKER_SIZE_PX.toFloat() / source.height,
+            )
+            val dstW = (source.width * scale).roundToInt().coerceIn(1, STICKER_SIZE_PX)
+            val dstH = (source.height * scale).roundToInt().coerceIn(1, STICKER_SIZE_PX)
+            val left = (STICKER_SIZE_PX - dstW) / 2
+            val top = (STICKER_SIZE_PX - dstH) / 2
+            Bitmap.createBitmap(STICKER_SIZE_PX, STICKER_SIZE_PX, Bitmap.Config.ARGB_8888).also { out ->
+                Canvas(out).drawBitmap(source, null, Rect(left, top, left + dstW, top + dstH), paint)
+            }
+        }
+        DeliveryVariant.FitWebp512 -> {
+            val longest = maxOf(source.width, source.height)
+            if (longest <= STICKER_SIZE_PX) {
+                source
+            } else {
+                val scale = STICKER_SIZE_PX.toFloat() / longest
+                val dstW = (source.width * scale).roundToInt().coerceIn(1, STICKER_SIZE_PX)
+                val dstH = (source.height * scale).roundToInt().coerceIn(1, STICKER_SIZE_PX)
+                Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888).also { out ->
+                    Canvas(out).drawBitmap(source, null, Rect(0, 0, dstW, dstH), paint)
+                }
+            }
+        }
+        DeliveryVariant.Png, DeliveryVariant.Original -> source
+    }
+}
+
+internal fun compressWebpWithin(bitmap: Bitmap, maxBytes: Int): ByteArray? {
+    val out = ByteArrayOutputStream()
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        if (bitmap.compress(Bitmap.CompressFormat.WEBP_LOSSLESS, 100, out) && out.size() <= maxBytes) {
+            return out.toByteArray()
+        }
+        var last: ByteArray? = null
+        for (quality in LOSSY_QUALITIES) {
+            out.reset()
+            if (!bitmap.compress(Bitmap.CompressFormat.WEBP_LOSSY, quality, out)) continue
+            val bytes = out.toByteArray()
+            last = bytes
+            if (bytes.size <= maxBytes) return bytes
+        }
+        return last
+    }
+    var last: ByteArray? = null
+    for (quality in LEGACY_QUALITIES) {
+        out.reset()
+        @Suppress("DEPRECATION")
+        if (!bitmap.compress(Bitmap.CompressFormat.WEBP, quality, out)) continue
+        val bytes = out.toByteArray()
+        last = bytes
+        if (bytes.size <= maxBytes) return bytes
+    }
+    return last
+}
+
+private val LOSSY_QUALITIES = intArrayOf(90, 80, 70, 60, 50, 35, 20, 10)
+private val LEGACY_QUALITIES = intArrayOf(100, 90, 80, 70, 60, 50, 35, 20, 10)

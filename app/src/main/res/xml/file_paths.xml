@@ -3,4 +3,7 @@
     <files-path
         name="stickers"
         path="stickers/" />
+    <cache-path
+        name="stickers-cache"
+        path="stickers/" />
 </paths>

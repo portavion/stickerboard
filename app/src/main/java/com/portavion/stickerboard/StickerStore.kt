@@ -98,6 +98,7 @@ class StickerStore(private val root: File, private val scratch: File) {
 
     private val dir: File get() = root.also { it.mkdirs() }
     private val looksDir: File get() = File(dir, "looks").also { it.mkdirs() }
+    private val deliveryDir: File get() = File(scratch, "stickers").also { it.mkdirs() }
 
     fun list(): List<Sticker> =
         dir.listFiles()
@@ -141,6 +142,7 @@ class StickerStore(private val root: File, private val scratch: File) {
 
     fun clearLook(sticker: Sticker): Sticker {
         File(looksDir, "${sticker.stem}.png").delete()
+        sweepDelivery(sticker.stem)
         return Sticker(sticker.original, look = null)
     }
 
@@ -148,10 +150,62 @@ class StickerStore(private val root: File, private val scratch: File) {
         File(looksDir, "${sticker.stem}.png").delete()
         sticker.original.file.delete()
         sweepTmp(sticker.stem)
+        sweepDelivery(sticker.stem)
     }
 
     fun contentUri(context: Context, sticker: Sticker): Uri =
-        FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", sticker.sent.file)
+        contentUri(context, sticker.sent.file)
+
+    /** Returns a FileProvider content URI for [file] under the sticker or sticker-cache roots. */
+    fun contentUri(context: Context, file: File): Uri =
+        FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+
+    /** Returns the already-cached file for [variant] of [sticker] without encoding, or null on a miss. */
+    fun cachedDelivery(sticker: Sticker, variant: DeliveryVariant): File? {
+        if (variant == DeliveryVariant.Original) return sticker.sent.file
+        val dest = deliveryFile(sticker, variant)
+        return dest.takeIf { it.isFile }
+    }
+
+    /**
+     * Returns a shareable file for [variant] of [sticker], transcoding into the sticker cache on
+     * demand and reusing cached results while [Sticker.sent] is unchanged.
+     */
+    fun prepareDelivery(sticker: Sticker, variant: DeliveryVariant): File? {
+        if (variant == DeliveryVariant.Original) return sticker.sent.file
+        val dest = deliveryFile(sticker, variant)
+        if (dest.isFile) return dest
+
+        val sent = sticker.sent
+        if (variant == DeliveryVariant.WhatsAppWebp &&
+            sent.format == ImageFormat.WEBP &&
+            isAnimatedWebp(sent.file)
+        ) {
+            return writeDelivery(dest) { out -> sent.file.inputStream().use { it.copyTo(out) } }
+        }
+
+        val decoded = decode(sent, maxPx = 1024) ?: return null
+        val rendered = renderForVariant(decoded, variant)
+        return try {
+            when (variant) {
+                DeliveryVariant.WhatsAppWebp, DeliveryVariant.SquareWebp512 -> {
+                    val bytes = compressWebpWithin(rendered, MAX_SQUARE_WEBP_BYTES) ?: return null
+                    writeDelivery(dest) { it.write(bytes) }
+                }
+                DeliveryVariant.FitWebp512 -> {
+                    val bytes = compressWebpWithin(rendered, MAX_FIT_WEBP_BYTES) ?: return null
+                    writeDelivery(dest) { it.write(bytes) }
+                }
+                DeliveryVariant.Png -> writeDelivery(dest) { out ->
+                    if (!rendered.compress(Bitmap.CompressFormat.PNG, 100, out)) throw IOException("compress")
+                }
+                DeliveryVariant.Original -> sent.file
+            }
+        } finally {
+            if (rendered !== decoded) rendered.recycle()
+            decoded.recycle()
+        }
+    }
 
     internal fun export(out: OutputStream): Int {
         val stickers = list()
@@ -277,6 +331,7 @@ class StickerStore(private val root: File, private val scratch: File) {
                 return null
             }
             sweepTmp(sticker.stem)
+            sweepDelivery(sticker.stem)
             Sticker(sticker.original, ImageFile(dest, ImageFormat.PNG))
         } catch (_: IOException) {
             tmp.delete()
@@ -290,6 +345,35 @@ class StickerStore(private val root: File, private val scratch: File) {
             !File(dir, "$stem.gif").exists() &&
             !File(dir, "$stem.jpg").exists() &&
             !File(looksDir, "$stem.png").exists()
+
+    private fun deliveryFile(sticker: Sticker, variant: DeliveryVariant): File {
+        val sent = sticker.sent.file
+        val kind = if (sticker.look != null) "look" else "orig"
+        return File(deliveryDir, "${sticker.stem}-$kind-${sent.length()}-${sent.lastModified()}-${variant.tag}.${variant.ext}")
+    }
+
+    private fun writeDelivery(dest: File, write: (OutputStream) -> Unit): File? {
+        val tmp = File(deliveryDir, "${dest.name}.tmp")
+        return try {
+            tmp.outputStream().use(write)
+            if (!tmp.renameTo(dest)) {
+                tmp.delete()
+                return null
+            }
+            dest
+        } catch (_: IOException) {
+            tmp.delete()
+            null
+        }
+    }
+
+    private fun sweepDelivery(stem: String) {
+        val folder = File(scratch, "stickers")
+        if (!folder.isDirectory) return
+        folder.listFiles()?.forEach { file ->
+            if (file.isFile && file.name.startsWith("$stem-")) file.delete()
+        }
+    }
 
     private fun sweepTmp(stem: String) {
         sweepTmpIn(dir, stem)

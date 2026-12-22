@@ -18,6 +18,7 @@ import android.inputmethodservice.InputMethodService
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -42,6 +43,8 @@ import androidx.core.view.inputmethod.InputConnectionCompat
 import androidx.core.view.inputmethod.InputContentInfoCompat
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import java.io.File
+import java.util.concurrent.Executors
 import kotlin.math.max
 
 /**
@@ -52,9 +55,11 @@ class StickerImeService : InputMethodService() {
     private val store by lazy { StickerStore(this) }
     private val ranks by lazy { RankStore.of(this) }
     private val main = Handler(Looper.getMainLooper())
+    private val deliveryExecutor = Executors.newSingleThreadExecutor()
     private var grid = GridAdapter()
     // True from a tap until the next input view starts, so a double tap sends one sticker.
     private var sending = false
+    private var inputGeneration = 0
     private var list: RecyclerView? = null
     private val tabs = mutableMapOf<Shelf, ImageView>()
     private var shelves: Shelves<Sticker> = Shelves.empty()
@@ -213,6 +218,7 @@ class StickerImeService : InputMethodService() {
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
+        inputGeneration++
         sending = false
         val metrics = resources.displayMetrics
         val columns = max(MIN_COLUMNS, (metrics.widthPixels / metrics.density / CELL_DP).toInt())
@@ -251,36 +257,120 @@ class StickerImeService : InputMethodService() {
         openApp?.visibility = if (shelves.libraryEmpty) View.VISIBLE else View.GONE
     }
 
+    override fun onFinishInputView(finishingInput: Boolean) {
+        inputGeneration++
+        sending = false
+        super.onFinishInputView(finishingInput)
+    }
+
+    override fun onDestroy() {
+        inputGeneration++
+        deliveryExecutor.shutdownNow()
+        super.onDestroy()
+    }
+
     private fun insertOrCopy(sticker: Sticker) {
         if (sending) return
         sending = true
         val editorInfo = currentInputEditorInfo
         val ic = currentInputConnection
-        val uri = store.contentUri(this, sticker)
-        editorInfo?.packageName?.let {
+        val accepted = editorInfo?.let { EditorInfoCompat.getContentMimeTypes(it) }.orEmpty()
+        val animatedWebp = sticker.sent.format == ImageFormat.WEBP && isAnimatedWebp(sticker.sent.file)
+        val plans = negotiateDelivery(
+            sourceFormat = sticker.sent.format,
+            isAnimatedWebp = animatedWebp,
+            acceptedMimeTypes = accepted,
+            targetPackage = editorInfo?.packageName,
+        )
+        Log.d(
+            TAG,
+            "send pkg=${editorInfo?.packageName} accepted=${accepted.joinToString()} plans=${plans.joinToString { "${it.variant}:${it.mime}" }}"
+        )
+        if (plans.isEmpty() || ic == null || editorInfo == null) {
+            finishWithClipboard(sticker)
+            return
+        }
+        tryPlan(sticker, plans, index = 0, gen = inputGeneration, targetPackage = editorInfo.packageName)
+    }
+
+    private fun tryPlan(
+        sticker: Sticker,
+        plans: List<DeliveryPlan>,
+        index: Int,
+        gen: Int,
+        targetPackage: String?,
+    ) {
+        if (index >= plans.size) {
+            finishWithClipboard(sticker)
+            return
+        }
+        val plan = plans[index]
+        val cached = store.cachedDelivery(sticker, plan.variant)
+        if (cached != null) {
+            attemptCommit(sticker, plans, index, cached, gen, targetPackage)
+            return
+        }
+        deliveryExecutor.execute {
+            val file = store.prepareDelivery(sticker, plan.variant)
+            main.post {
+                if (gen != inputGeneration) {
+                    sending = false
+                    return@post
+                }
+                if (file == null) {
+                    tryPlan(sticker, plans, index + 1, gen, targetPackage)
+                } else {
+                    attemptCommit(sticker, plans, index, file, gen, targetPackage)
+                }
+            }
+        }
+    }
+
+    private fun attemptCommit(
+        sticker: Sticker,
+        plans: List<DeliveryPlan>,
+        index: Int,
+        file: File,
+        gen: Int,
+        targetPackage: String?,
+    ) {
+        val editorInfo = currentInputEditorInfo
+        val ic = currentInputConnection
+        if (editorInfo == null || ic == null || editorInfo.packageName != targetPackage) {
+            sending = false
+            return
+        }
+        val plan = plans[index]
+        val uri = store.contentUri(this, file)
+        editorInfo.packageName?.let {
             grantUriPermission(it, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        val accepted = editorInfo?.let { EditorInfoCompat.getContentMimeTypes(it) }.orEmpty()
-        val canCommit = accepted.any { declared ->
-            ClipDescription.compareMimeTypes(sticker.sent.format.mime, declared) ||
-                ClipDescription.compareMimeTypes("image/*", declared)
-        }
-        val committed = canCommit && ic != null && editorInfo != null &&
-            InputConnectionCompat.commitContent(
-                ic,
-                editorInfo,
-                InputContentInfoCompat(
-                    uri,
-                    ClipDescription(sticker.sent.file.name, arrayOf(sticker.sent.format.mime)),
-                    null
-                ),
-                InputConnectionCompat.INPUT_CONTENT_GRANT_READ_URI_PERMISSION,
+        val committed = InputConnectionCompat.commitContent(
+            ic,
+            editorInfo,
+            InputContentInfoCompat(
+                uri,
+                ClipDescription(file.name, arrayOf(plan.mime)),
                 null
-            )
-        if (!committed) {
-            copyToClipboard(sticker)
-            Toast.makeText(this, R.string.paste_from_clipboard, Toast.LENGTH_LONG).show()
+            ),
+            InputConnectionCompat.INPUT_CONTENT_GRANT_READ_URI_PERMISSION,
+            null
+        )
+        Log.d(TAG, "commit ${plan.variant}:${plan.mime} bytes=${file.length()} ok=$committed")
+        if (committed) {
+            finishSend(sticker)
+        } else {
+            tryPlan(sticker, plans, index + 1, gen, targetPackage)
         }
+    }
+
+    private fun finishWithClipboard(sticker: Sticker) {
+        copyToClipboard(sticker)
+        Toast.makeText(this, R.string.paste_from_clipboard, Toast.LENGTH_LONG).show()
+        finishSend(sticker)
+    }
+
+    private fun finishSend(sticker: Sticker) {
         ranks.recordSend(sticker)
         // Leave the pressed tile on screen for a beat so a hit reads as a hit.
         main.postDelayed(::goBackToPreviousIme, SWITCH_BACK_MS)
@@ -392,6 +482,7 @@ class StickerImeService : InputMethodService() {
     }
 
     companion object {
+        private const val TAG = "stickerboard"
         private const val MIN_COLUMNS = 4
         private const val CELL_DP = 88
         private const val SWITCH_BACK_MS = 120L
