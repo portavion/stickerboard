@@ -1,0 +1,153 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      track:
+        description: "Google Play track to release to"
+        required: true
+        default: "alpha"
+        type: choice
+        options:
+          - alpha
+          - internal
+          - beta
+          - production
+      status:
+        description: "Google Play release status"
+        required: true
+        default: "completed"
+        type: choice
+        options:
+          - completed
+          - draft
+      publish_github_release:
+        description: "Create or update the matching GitHub release with the signed APK"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Resolve release metadata
+        id: meta
+        run: |
+          VERSION_NAME=$(sed -nE 's/.*versionName = "([^"]+)".*/\1/p' app/build.gradle.kts | head -n 1)
+          VERSION_CODE=$(sed -nE 's/.*versionCode = ([0-9]+).*/\1/p' app/build.gradle.kts | head -n 1)
+          if [ "${{ github.event_name }}" = "push" ]; then
+            TAG="${GITHUB_REF_NAME}"
+            if [[ "$TAG" == *-internal* ]]; then
+              TRACK="internal"
+            elif [[ "$TAG" == *-* ]]; then
+              TRACK="alpha"
+            else
+              TRACK="production"
+            fi
+            STATUS="completed"
+            PUBLISH_GH="true"
+          else
+            TAG="v${VERSION_NAME}"
+            TRACK="${{ inputs.track }}"
+            STATUS="${{ inputs.status }}"
+            PUBLISH_GH="${{ inputs.publish_github_release }}"
+          fi
+          IS_PRERELEASE="false"
+          if [[ "$TAG" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "track=${TRACK}" >> "$GITHUB_OUTPUT"
+          echo "status=${STATUS}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "publish_gh=${PUBLISH_GH}" >> "$GITHUB_OUTPUT"
+          echo "Releasing ${VERSION_CODE} (${VERSION_NAME}) tag=${TAG} -> Play track=${TRACK} (${STATUS})"
+
+      - name: Configure release keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          mkdir -p "$HOME/.android"
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$HOME/.android/stickerboard-release.jks"
+          chmod 600 "$HOME/.android/stickerboard-release.jks"
+          cat > "$HOME/.android/stickerboard-release.properties" <<EOF
+          storeFile=$HOME/.android/stickerboard-release.jks
+          storePassword=$KEYSTORE_PASSWORD
+          keyAlias=$KEY_ALIAS
+          keyPassword=$KEY_PASSWORD
+          EOF
+          chmod 600 "$HOME/.android/stickerboard-release.properties"
+
+      - name: Validate and build signed release artifacts
+        run: |
+          bash scripts/check-no-compose-effect.sh
+          ./gradlew :app:testDebugUnitTest bundleRelease assembleRelease
+
+      - name: Authenticate to Google Cloud (Workload Identity Federation)
+        id: google-auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/176521183387/locations/global/workloadIdentityPools/github-actions/providers/github
+          service_account: play-release@stickerboard-release.iam.gserviceaccount.com
+          create_credentials_file: true
+
+      - name: Upload bundle to Google Play
+        uses: r0adkll/upload-google-play@v1
+        with:
+          serviceAccountJson: ${{ steps.google-auth.outputs.credentials_file_path }}
+          packageName: com.portavion.stickerboard
+          releaseFiles: app/build/outputs/bundle/release/app-release.aab
+          mappingFile: app/build/outputs/mapping/release/mapping.txt
+          track: ${{ steps.meta.outputs.track }}
+          status: ${{ steps.meta.outputs.status }}
+          releaseName: "${{ steps.meta.outputs.version_code }} (${{ steps.meta.outputs.version_name }})"
+
+      - name: Publish signed APK to GitHub Release
+        if: steps.meta.outputs.publish_gh == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          VER="${{ steps.meta.outputs.version_name }}"
+          APK="app/build/outputs/apk/release/app-release.apk#stickerboard-${VER}.apk"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK" --clobber
+          else
+            ARGS=(--title "$VER" --generate-notes)
+            if [ "${{ steps.meta.outputs.prerelease }}" = "true" ]; then
+              ARGS+=(--prerelease)
+            fi
+            gh release create "$TAG" "$APK" "${ARGS[@]}"
+          fi
+
+      - name: Clean up release keystore
+        if: always()
+        run: rm -f "$HOME/.android/stickerboard-release.jks" "$HOME/.android/stickerboard-release.properties"

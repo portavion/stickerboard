@@ -27,6 +27,22 @@ Pass `ANDROID_SERIAL=<host:port>` if more than one device is connected. Enable *
 
 ## Release
 
+### Automated release (GitHub Actions → Google Play + GitHub Releases)
+
+Pushing a version tag triggers `.github/workflows/release.yml`, which runs tests, builds the signed `.aab` and `.apk`, uploads the `.aab` (+ R8 mapping) to Google Play via keyless Workload Identity Federation, and publishes the `.apk` on GitHub Releases:
+
+1. Bump `versionCode` and `versionName` in `app/build.gradle.kts` and commit to `main`.
+2. Tag and push:
+   ```sh
+   git tag v1.0.0-beta.5 && git push origin main v1.0.0-beta.5
+   ```
+   - `v*-beta*` / `v*-alpha*` tags upload to Play's **Closed testing - Alpha** (`alpha`) track.
+   - `v*-internal*` tags upload to **Internal testing** (`internal`).
+   - Clean `vX.Y.Z` tags upload to **Production** (`production`).
+   - You can also trigger a manual upload to any track from the **Release** workflow (`workflow_dispatch`).
+
+### Local release build
+
 Stickers live in the app’s private data. They survive an update only if the APK is signed with the **same** key as the copy already on the phone.
 
 Always sign release with `~/.android/stickerboard-release.jks` (passwords in `~/.android/stickerboard-release.properties`). Never generate a new key. `./gradlew assembleRelease` / `installRelease` use that keystore and fail if it is missing.
