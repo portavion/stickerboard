@@ -572,7 +572,11 @@ class StickerImeService : InputMethodService() {
     private fun openFxSheet(sticker: Sticker) {
         if (sending) return
         sheetSticker = sticker
-        sheetFx = if (armedFx != StickerFx.None) armedFx else lastFx
+        sheetFx = when {
+            armedFx != StickerFx.None -> armedFx
+            sticker.fx != StickerFx.None -> sticker.fx
+            else -> lastFx
+        }
         val host = sheetPreviewHost ?: return
         host.removeAllViews()
         sheetPreview?.stopPreview()
@@ -1003,18 +1007,20 @@ class StickerImeService : InputMethodService() {
         override fun onBindViewHolder(holder: Holder, position: Int) {
             val sticker = stickers[position]
             holder.image.setImageBitmap(StickerStore.decode(sticker.sent))
-            if (currentArmedFx != StickerFx.None) {
-                holder.fxBadge.text = currentArmedFx.badge
+            val effectiveFx = if (currentArmedFx != StickerFx.None) currentArmedFx else sticker.fx
+            if (effectiveFx != StickerFx.None) {
+                holder.fxBadge.text = effectiveFx.badge
                 holder.fxBadge.visibility = View.VISIBLE
             } else {
                 holder.fxBadge.visibility = View.GONE
             }
             holder.itemView.setOnClickListener { v ->
                 v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                if (armedFx == StickerFx.None) {
+                val fx = if (armedFx != StickerFx.None) armedFx else sticker.fx
+                if (fx == StickerFx.None) {
                     insertOrCopy(sticker)
                 } else {
-                    insertOrCopyWithFx(sticker, armedFx, v)
+                    insertOrCopyWithFx(sticker, fx, v)
                 }
             }
             // A handled long click already plays the LONG_PRESS haptic.

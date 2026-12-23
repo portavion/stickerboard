@@ -22,12 +22,16 @@ class StickerFxTest {
             assertEquals(fx, StickerFx.fromId(fx.id))
             assertTrue("${fx.id} must have multiple frames", fx.frameCount >= 20)
             assertTrue("${fx.id} frame duration >= 40ms", fx.frameDurationMs >= 40)
-            assertEquals("${fx.id} GIF should run at 50 FPS (20ms)", 20, fx.gifFrameDurationMs)
+            assertEquals("${fx.id} GIF duration is centisecond-aligned", 0, fx.gifFrameDurationMs % 10)
             assertEquals("${fx.id} GIF frames cover loopMs exactly", fx.loopMs, fx.gifFrameCount * fx.gifFrameDurationMs)
+            assertTrue("${fx.id} padMaxW in (0, 1]", fx.padMaxW in 0.6f..1.0f)
+            assertTrue("${fx.id} padMaxH in (0, 1]", fx.padMaxH in 0.6f..1.0f)
             val src = fx.fragmentShader()
             assertTrue("${fx.id} shader version", src.startsWith("#version 300 es"))
             assertTrue("${fx.id} shader main", src.contains("void main()"))
         }
+        assertTrue(StickerFx.Polychrome.padMaxW > StickerFx.Hellfire.padMaxW)
+        assertTrue(StickerFx.Intensifies.padMaxH > StickerFx.Hellfire.padMaxH)
         assertEquals(StickerFx.None, StickerFx.fromId("unknown_id"))
     }
 
@@ -92,7 +96,7 @@ class StickerFxTest {
     }
 
     @Test
-    fun resolveSaveActionWritesWhenFxSelectedEvenOnUneditedOriginal() {
+    fun resolveSaveActionHandlesSavedFxAndChanges() {
         assertEquals(
             SaveAction.Write(Style.Original),
             resolveSaveAction(hasSavedLook = false, chosen = Style.Original, photoEdited = false, fx = StickerFx.Hellfire),
@@ -101,6 +105,66 @@ class StickerFxTest {
             SaveAction.Write(Style.Saved),
             resolveSaveAction(hasSavedLook = true, chosen = Style.Saved, photoEdited = false, fx = StickerFx.Glitch),
         )
+        assertEquals(
+            SaveAction.None,
+            resolveSaveAction(
+                hasSavedLook = true,
+                chosen = Style.Saved,
+                photoEdited = false,
+                fx = StickerFx.Hellfire,
+                savedFx = StickerFx.Hellfire,
+            ),
+        )
+        assertEquals(
+            SaveAction.Write(Style.Saved),
+            resolveSaveAction(
+                hasSavedLook = true,
+                chosen = Style.Saved,
+                photoEdited = false,
+                fx = StickerFx.None,
+                savedFx = StickerFx.Hellfire,
+            ),
+        )
+        assertEquals(
+            SaveAction.ClearLook,
+            resolveSaveAction(
+                hasSavedLook = true,
+                chosen = Style.Original,
+                photoEdited = false,
+                fx = StickerFx.None,
+                savedFx = StickerFx.Hellfire,
+            ),
+        )
+    }
+
+    @Test
+    fun savedLookFxRecipePersistsRoundTripsThroughZipAndClearsCleanly() {
+        val stickers = tmp.newFolder("stickers")
+        val scratch = tmp.newFolder("cache")
+        val store = StickerStore(root = stickers, scratch = scratch)
+        val imported = (store.import(PNG.inputStream()) as ImportResult.Saved).sticker
+
+        val saved = store.saveLook(imported, PNG.inputStream(), fx = StickerFx.Polychrome)
+        assertNotNull(saved)
+        assertEquals(StickerFx.Polychrome, saved!!.fx)
+        assertEquals(StickerFx.Polychrome, store.list().single().fx)
+
+        val zip = ByteArrayOutputStream().also { store.export(it) }.toByteArray()
+        val restoredStore = StickerStore(root = tmp.newFolder("restored-fx"), scratch = tmp.newFolder("rcache-fx"))
+        val restored = restoredStore.restore(zip.inputStream()) as RestoreResult.Done
+        assertEquals(1, restored.written)
+        val restoredSticker = restoredStore.list().single()
+        assertEquals(ImageFormat.PNG, restoredSticker.look?.format)
+        assertEquals(StickerFx.Polychrome, restoredSticker.fx)
+
+        val clearedFx = store.saveLook(saved, PNG.inputStream(), fx = StickerFx.None)
+        assertEquals(StickerFx.None, clearedFx!!.fx)
+        assertEquals(StickerFx.None, store.list().single().fx)
+
+        val reSaved = store.saveLook(clearedFx, PNG.inputStream(), fx = StickerFx.Hellfire)!!
+        store.clearLook(reSaved)
+        assertEquals(StickerFx.None, store.list().single().fx)
+        assertNull(store.list().single().look)
     }
 
     @Test

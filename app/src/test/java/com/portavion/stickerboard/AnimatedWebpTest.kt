@@ -115,51 +115,62 @@ class AnimatedWebpTest {
     }
 
     @Test
-    fun animatedGifEncodesValidMultiFrameTransparentGif89aWithDecodableLzw() {
+    fun animatedGifEncodesPerFrameLctDeltaDisposalAndAlphaDitheredGlow() {
         val w = 32
         val h = 32
         val frame1 = IntArray(w * h)
         val frame2 = IntArray(w * h)
+        val frame3 = IntArray(w * h)
         for (y in 4 until 28) {
             for (x in 4 until 28) {
                 frame1[y * w + x] = 0xFFFF2020.toInt()
                 frame2[y * w + x] = 0xFF2040FF.toInt()
             }
         }
-        val gif = AnimatedGif.encodeArgbFrames(listOf(frame1, frame2), w, h, frameDurationMs = 120)
+        // Frame 3 shrinks the opaque box (forcing disposal=2 on frame 2) and adds a soft alpha=70 glow.
+        for (y in 8 until 24) {
+            for (x in 8 until 24) {
+                frame3[y * w + x] = 0xFF20FF40.toInt()
+            }
+        }
+        for (y in 2 until 8) {
+            for (x in 8 until 24) {
+                frame3[y * w + x] = 0x46FFAA00
+            }
+        }
+
+        val gif = AnimatedGif.encodeArgbFrames(listOf(frame1, frame2, frame3), w, h, frameDurationMs = 50)
         assertEquals("GIF89a", String(gif, 0, 6))
         assertEquals(w, (gif[6].toInt() and 0xFF) or ((gif[7].toInt() and 0xFF) shl 8))
         assertEquals(h, (gif[8].toInt() and 0xFF) or ((gif[9].toInt() and 0xFF) shl 8))
+        assertEquals(0xF0, gif[10].toInt() and 0xFF)
         assertEquals(0x3B, gif.last().toInt() and 0xFF)
 
-        // Walk GIF89a blocks: header(13) + GCT(768) -> NETSCAPE2.0 + 2 frames
-        var p = 13 + 256 * 3
+        // Walk GIF89a blocks: header(13) + 2-entry GCT(6) -> NETSCAPE2.0 + 3 LCT frames
+        var p = 13 + 6
         assertEquals(0x21, gif[p].toInt() and 0xFF)
         assertEquals(0xFF, gif[p + 1].toInt() and 0xFF)
         assertEquals("NETSCAPE2.0", String(gif, p + 3, 11))
-        p += 19 // skip NETSCAPE2.0 application extension
+        p += 19
 
-        val decodedFrames = mutableListOf<ByteArray>()
+        val gceFlagsList = mutableListOf<Int>()
+        val decodedFrames = mutableListOf<Pair<FrameRect, ByteArray>>()
         while (p < gif.size && (gif[p].toInt() and 0xFF) != 0x3B) {
-            // Graphic Control Extension
             assertEquals(0x21, gif[p].toInt() and 0xFF)
             assertEquals(0xF9, gif[p + 1].toInt() and 0xFF)
-            assertEquals(0x09, gif[p + 3].toInt() and 0xFF) // disposal=2, transparent=1
-            assertEquals(12, (gif[p + 4].toInt() and 0xFF) or ((gif[p + 5].toInt() and 0xFF) shl 8))
+            gceFlagsList += gif[p + 3].toInt() and 0xFF
+            assertEquals(5, (gif[p + 4].toInt() and 0xFF) or ((gif[p + 5].toInt() and 0xFF) shl 8))
             assertEquals(255, gif[p + 6].toInt() and 0xFF)
             p += 8
 
-            // Image Descriptor (tight sub-rect for the 24x24 opaque square at (4, 4))
             assertEquals(0x2C, gif[p].toInt() and 0xFF)
             val fx = (gif[p + 1].toInt() and 0xFF) or ((gif[p + 2].toInt() and 0xFF) shl 8)
             val fy = (gif[p + 3].toInt() and 0xFF) or ((gif[p + 4].toInt() and 0xFF) shl 8)
             val fw = (gif[p + 5].toInt() and 0xFF) or ((gif[p + 6].toInt() and 0xFF) shl 8)
             val fh = (gif[p + 7].toInt() and 0xFF) or ((gif[p + 8].toInt() and 0xFF) shl 8)
-            assertEquals(4, fx)
-            assertEquals(4, fy)
-            assertEquals(24, fw)
-            assertEquals(24, fh)
+            assertEquals(0x87, gif[p + 9].toInt() and 0xFF)
             p += 10
+            p += 256 * 3 // skip 256-entry Local Color Table
 
             val minCodeSize = gif[p++].toInt() and 0xFF
             assertEquals(8, minCodeSize)
@@ -170,13 +181,17 @@ class AnimatedWebpTest {
                 lzw.write(gif, p, len)
                 p += len
             }
-            decodedFrames += decodeGifLzw(lzw.toByteArray(), minCodeSize, fw * fh)
+            decodedFrames += FrameRect(fx, fy, fw, fh) to decodeGifLzw(lzw.toByteArray(), minCodeSize, fw * fh)
         }
-        assertEquals(2, decodedFrames.size)
-        // Center pixel of the 24x24 sub-rect is opaque red in frame 0 and opaque blue in frame 1
-        val c0 = decodedFrames[0][12 * 24 + 12].toInt() and 0xFF
-        val c1 = decodedFrames[1][12 * 24 + 12].toInt() and 0xFF
-        assertTrue(c0 != 255 && c1 != 255 && c0 != c1)
+        assertEquals(3, decodedFrames.size)
+        // Frame 0 -> 1 keeps same opaque footprint (disposal=1, 0x05); frame 1 -> 2 shrinks (disposal=2, 0x09).
+        assertEquals(listOf(0x05, 0x09, 0x09), gceFlagsList)
+        assertEquals(FrameRect(4, 4, 24, 24), decodedFrames[0].first)
+        assertEquals(FrameRect(4, 4, 24, 24), decodedFrames[1].first)
+        // Frame 2's soft alpha=70 glow at y=2..7 must survive via Bayer alpha dithering (y < 8).
+        assertTrue("Expected alpha-dithered glow above y=8, got ${decodedFrames[2].first}", decodedFrames[2].first.y < 8)
+        val nonTransparentGlow = decodedFrames[2].second.count { (it.toInt() and 0xFF) != 255 }
+        assertTrue("Expected solid + dithered glow pixels, got $nonTransparentGlow", nonTransparentGlow > 16 * 16)
     }
 
     private fun decodeGifLzw(data: ByteArray, minCodeSize: Int, expectedPixels: Int): ByteArray {

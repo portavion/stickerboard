@@ -3,6 +3,7 @@ package com.portavion.stickerboard
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
@@ -95,5 +96,68 @@ class StickerDeliveryDeviceTest {
         assertEquals(200, rendered.width)
         assertEquals(120, rendered.height)
         small.recycle()
+    }
+
+    @Test
+    fun nativeLibwebpAndHighResGifEncodeFxWithinBudgets() {
+        assertTrue("Native libwebp JNI library must load on device", NativeWebpAnim.isAvailable)
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val store = StickerStore(context)
+        val source = Bitmap.createBitmap(560, 560, Bitmap.Config.ARGB_8888)
+        for (y in 40 until 520) {
+            for (x in 40 until 520) {
+                val dx = x - 280
+                val dy = y - 280
+                if (dx * dx + dy * dy <= 220 * 220) {
+                    val r = ((x * 255) / 560).coerceIn(0, 255)
+                    val g = ((y * 255) / 560).coerceIn(0, 255)
+                    val b = (((x + y) * 127) / 560).coerceIn(0, 255)
+                    source.setPixel(x, y, Color.argb(255, r, g, b))
+                }
+            }
+        }
+        val tmpPng = File(context.cacheDir, "fx-device-test.png")
+        tmpPng.outputStream().use { source.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        source.recycle()
+
+        val imported = (tmpPng.inputStream().use { store.import(it) } as ImportResult.Saved).sticker
+        tmpPng.delete()
+        val baker = FxBaker()
+        try {
+            // Verify decode() no longer halves a 560px image to 280px when maxPx = 512.
+            val decoded = StickerStore.decode(imported.sent, maxPx = STICKER_SIZE_PX)!!
+            assertEquals(560, decoded.width)
+            decoded.recycle()
+
+            for (fx in listOf(StickerFx.Hellfire, StickerFx.Polychrome, StickerFx.Kirakira)) {
+                val waFile = store.prepareFxDelivery(imported, fx, FxDeliveryKind.WhatsAppAnimatedWebp, baker)
+                assertNotNull("WhatsApp WebP bake failed for ${fx.id}", waFile)
+                waFile!!
+                assertTrue("${fx.id} WhatsApp WebP must be <= 500KB, got ${waFile.length()}", waFile.length() <= MAX_ANIMATED_WEBP_BYTES)
+                assertTrue("${fx.id} WhatsApp WebP must sniff as animated WebP", isAnimatedWebp(waFile))
+
+                val hqFile = store.prepareFxDelivery(imported, fx, FxDeliveryKind.AnimatedWebp, baker)
+                assertNotNull("HQ WebP bake failed for ${fx.id}", hqFile)
+                hqFile!!
+                assertTrue("${fx.id} HQ WebP must be <= 1.8MB, got ${hqFile.length()}", hqFile.length() <= MAX_HIGH_RES_ANIMATED_WEBP_BYTES)
+                assertTrue("${fx.id} HQ WebP must sniff as animated WebP", isAnimatedWebp(hqFile))
+
+                val gifFile = store.prepareFxDelivery(imported, fx, FxDeliveryKind.AnimatedGif, baker)
+                assertNotNull("GIF bake failed for ${fx.id}", gifFile)
+                gifFile!!
+                val header = gifFile.readBytes().copyOf(10)
+                assertEquals("GIF89a", String(header, 0, 6))
+                val gifW = (header[6].toInt() and 0xFF) or ((header[7].toInt() and 0xFF) shl 8)
+                assertEquals(448, gifW)
+
+                Log.i(
+                    "StickerDeliveryDeviceTest",
+                    "fx=${fx.id} wa=${waFile.length()}B hq=${hqFile.length()}B gif=${gifFile.length()}B",
+                )
+            }
+        } finally {
+            baker.release()
+            store.delete(imported)
+        }
     }
 }

@@ -127,19 +127,21 @@ sealed interface SaveAction {
 }
 
 /**
- * What saving [chosen] takes, given whether the sticker already has a saved look. With [photoEdited]
- * or an animated [fx], even [Style.Original] is written because the output differs from the
- * original file.
+ * What saving [chosen] takes, given whether the sticker already has a saved look and saved [savedFx].
+ * With [photoEdited] or a changed [fx], even [Style.Original] is written because the output differs
+ * from the original file.
  */
 fun resolveSaveAction(
     hasSavedLook: Boolean,
     chosen: Style,
     photoEdited: Boolean,
     fx: StickerFx = StickerFx.None,
+    savedFx: StickerFx = StickerFx.None,
 ): SaveAction {
     val sending = if (hasSavedLook) Style.Saved else Style.Original
     return when {
-        photoEdited || fx != StickerFx.None -> SaveAction.Write(chosen)
+        photoEdited -> SaveAction.Write(chosen)
+        fx != savedFx -> if (fx == StickerFx.None && chosen == Style.Original) SaveAction.ClearLook else SaveAction.Write(chosen)
         chosen == sending -> SaveAction.None
         chosen == Style.Original -> SaveAction.ClearLook
         else -> SaveAction.Write(chosen)
@@ -210,6 +212,7 @@ sealed interface Editor {
                         step.activeStyle,
                         photoEdited = !step.appliedEdit.isIdentity,
                         fx = step.fx,
+                        savedFx = sticker.fx,
                     )
             }
 
@@ -265,7 +268,15 @@ class EditorSession private constructor(
             put(Style.Original, orientedPhoto(ready.source, edit.orientation).applyCrop(edit.crop))
             if (edit.isIdentity && ready.saved != null) put(Style.Saved, ready.saved)
         }
-        state = ready.copy(step = EditorStep.StyleStage(edit, CutoutState.Running, previews, chosen = left?.chosen))
+        state = ready.copy(
+            step = EditorStep.StyleStage(
+                edit,
+                CutoutState.Running,
+                previews,
+                chosen = left?.chosen,
+                fx = left?.fx ?: sticker.fx,
+            )
+        )
         startCutout()
     }
 
@@ -312,53 +323,7 @@ class EditorSession private constructor(
                 }
                 is SaveAction.Write -> {
                     val pixels = styles.previews.getValue(action.style)
-                    if (styles.fx == StickerFx.None) {
-                        withContext(Dispatchers.IO) { store.saveLook(sticker, pixels) } != null
-                    } else {
-                        val baked = withContext(Dispatchers.Default) {
-                            val baker = FxBaker()
-                            try {
-                                val frames = baker.bakeFrames(pixels, styles.fx, size = STICKER_SIZE_PX)
-                                    ?: return@withContext null
-                                val webp = try {
-                                    encodeAnimatedWebpWithin(
-                                        frames = frames,
-                                        canvasWidth = STICKER_SIZE_PX,
-                                        canvasHeight = STICKER_SIZE_PX,
-                                        frameDurationMs = styles.fx.frameDurationMs,
-                                        maxBytes = MAX_ANIMATED_WEBP_BYTES,
-                                    )
-                                } finally {
-                                    frames.forEach { it.recycle() }
-                                } ?: return@withContext null
-                                val gifDim = FxDeliveryKind.AnimatedGif.sizePx
-                                val gifFrames = baker.bakeArgbFrames(
-                                    source = pixels,
-                                    fx = styles.fx,
-                                    size = gifDim,
-                                    frameCount = styles.fx.gifFrameCount,
-                                )
-                                val gif = gifFrames?.let {
-                                    AnimatedGif.encodeArgbFrames(
-                                        frames = it,
-                                        width = gifDim,
-                                        height = gifDim,
-                                        frameDurationMs = styles.fx.gifFrameDurationMs,
-                                    )
-                                }
-                                webp to gif
-                            } finally {
-                                baker.release()
-                            }
-                        }
-                        if (baked == null) {
-                            false
-                        } else {
-                            withContext(Dispatchers.IO) {
-                                store.saveAnimatedLook(sticker, baked.first, baked.second)
-                            } != null
-                        }
-                    }
+                    withContext(Dispatchers.IO) { store.saveLook(sticker, pixels, styles.fx) } != null
                 }
             }
             if (saved) {
@@ -476,6 +441,7 @@ fun EditorRoute(session: EditorSession, store: StickerStore, onDone: () -> Unit)
             StyleStage(
                 step,
                 sending = state.sending,
+                savedFx = state.sticker.fx,
                 onPick = session::pick,
                 onPickFx = session::pickFx,
                 onRetry = session::retry,
@@ -602,6 +568,7 @@ private fun AdjustControls(edit: PhotoEdit, source: Bitmap?, onEdit: ((PhotoEdit
 private fun ColumnScope.StyleStage(
     step: EditorStep.StyleStage,
     sending: Style,
+    savedFx: StickerFx,
     onPick: (Style) -> Unit,
     onPickFx: (StickerFx) -> Unit,
     onRetry: () -> Unit,
@@ -747,7 +714,7 @@ private fun ColumnScope.StyleStage(
                         image = bitmap,
                         crop = style == Style.Original,
                         selected = style == step.activeStyle,
-                        sending = style == sending && step.appliedEdit.isIdentity && step.fx == StickerFx.None,
+                        sending = style == sending && step.appliedEdit.isIdentity && step.fx == savedFx,
                         onClick = { onPick(style) },
                     )
                 }

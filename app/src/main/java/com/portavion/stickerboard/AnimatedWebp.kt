@@ -5,6 +5,7 @@ import android.os.Build
 import java.io.ByteArrayOutputStream
 
 internal const val MAX_ANIMATED_WEBP_BYTES = 500_000
+internal const val MAX_HIGH_RES_ANIMATED_WEBP_BYTES = 1_800_000
 
 /** A single encoded WebP frame positioned on an animated WebP canvas. */
 data class AnimatedWebpFrame(
@@ -209,9 +210,77 @@ private fun wrapSingleFrameWebp(chunks: ByteArray, width: Int, height: Int): Byt
 }
 
 /**
+ * Encodes straight RGBA8 [rgbaFrames] (`canvasWidth * canvasHeight * 4` bytes each) into an
+ * animated WebP within [maxBytes]. Uses native `libwebp` (`WebPAnimEncoder`) with inter-frame
+ * delta compression, independent alpha quality, mixed lossy/lossless frames, and sharp YUV when
+ * available, falling back to Android's [Bitmap.compress] muxer otherwise.
+ */
+fun encodeAnimatedWebpRgbaWithin(
+    rgbaFrames: List<ByteArray>,
+    canvasWidth: Int,
+    canvasHeight: Int,
+    frameDurationMs: Int,
+    maxBytes: Int = MAX_ANIMATED_WEBP_BYTES,
+): ByteArray? {
+    if (rgbaFrames.isEmpty()) return null
+    if (NativeWebpAnim.isAvailable) {
+        val tiers = if (maxBytes > MAX_ANIMATED_WEBP_BYTES) NATIVE_HQ_TIERS else NATIVE_WA_TIERS
+        val first = encodeWithTier(rgbaFrames, canvasWidth, canvasHeight, frameDurationMs, tiers[0])
+        if (first != null && first.size <= maxBytes) return first
+
+        var last = first
+        val startIndex = if (first != null && tiers.size > 2) {
+            val ratio = maxBytes.toFloat() / first.size.toFloat()
+            when {
+                ratio >= 0.82f -> 1
+                ratio >= 0.62f -> 2.coerceAtMost(tiers.lastIndex)
+                ratio >= 0.45f -> 3.coerceAtMost(tiers.lastIndex)
+                else -> 4.coerceAtMost(tiers.lastIndex)
+            }
+        } else {
+            1
+        }
+        for (i in startIndex until tiers.size) {
+            val encoded = encodeWithTier(rgbaFrames, canvasWidth, canvasHeight, frameDurationMs, tiers[i]) ?: continue
+            last = encoded
+            if (encoded.size <= maxBytes) return encoded
+        }
+        if (rgbaFrames.size >= 12) {
+            val decimated = rgbaFrames.filterIndexed { index, _ -> index % 2 == 0 }
+            val doubledDuration = frameDurationMs * 2
+            for (tier in NATIVE_DECIMATED_TIERS) {
+                val encoded = encodeWithTier(decimated, canvasWidth, canvasHeight, doubledDuration, tier) ?: continue
+                last = encoded
+                if (encoded.size <= maxBytes) return encoded
+            }
+        }
+        return last
+    }
+
+    val bitmaps = rgbaFrames.map { raw ->
+        val argb = IntArray(canvasWidth * canvasHeight)
+        for (i in argb.indices) {
+            val o = i * 4
+            val r = raw[o].toInt() and 0xFF
+            val g = raw[o + 1].toInt() and 0xFF
+            val b = raw[o + 2].toInt() and 0xFF
+            val a = raw[o + 3].toInt() and 0xFF
+            argb[i] = (a shl 24) or (r shl 16) or (g shl 8) or b
+        }
+        Bitmap.createBitmap(argb, canvasWidth, canvasHeight, Bitmap.Config.ARGB_8888)
+    }
+    return try {
+        encodeAnimatedWebpWithin(bitmaps, canvasWidth, canvasHeight, frameDurationMs, maxBytes)
+    } finally {
+        bitmaps.forEach { it.recycle() }
+    }
+}
+
+/**
  * Encodes [frames] (all sized `[canvasWidth] x [canvasHeight]`) into an animated WebP that stays
- * within [maxBytes], pruning invisible faint alpha noise, tightening frame crops, and stepping
- * WebP lossy quality down as needed.
+ * within [maxBytes], pruning invisible faint alpha noise, tightening frame crops, quantizing
+ * semi-transparent alpha for better `ALPH` compression, and stepping WebP lossy quality down as
+ * needed.
  */
 fun encodeAnimatedWebpWithin(
     frames: List<Bitmap>,
@@ -224,16 +293,23 @@ fun encodeAnimatedWebpWithin(
     val pixels = IntArray(canvasWidth * canvasHeight)
     val cropped = frames.map { bmp ->
         bmp.getPixels(pixels, 0, canvasWidth, 0, 0, canvasWidth, canvasHeight)
-        var clearedAny = false
+        var modified = false
         for (i in pixels.indices) {
-            val a = pixels[i] ushr 24
+            val c = pixels[i]
+            val a = c ushr 24
             if (a in 1..ALPHA_CUTOFF) {
                 pixels[i] = 0
-                clearedAny = true
+                modified = true
+            } else if (a in (ALPHA_CUTOFF + 1)..249) {
+                val q = ((a + 4) and 0xF8).coerceAtMost(248)
+                if (q != a) {
+                    pixels[i] = (q shl 24) or (c and 0x00FFFFFF)
+                    modified = true
+                }
             }
         }
         val rect = tightEvenBounds(pixels, canvasWidth, canvasHeight)
-        val sub = if (!clearedAny && rect.x == 0 && rect.y == 0 && rect.width == canvasWidth && rect.height == canvasHeight) {
+        val sub = if (!modified && rect.x == 0 && rect.y == 0 && rect.width == canvasWidth && rect.height == canvasHeight) {
             bmp
         } else {
             val subPx = IntArray(rect.width * rect.height)
@@ -283,6 +359,55 @@ fun encodeAnimatedWebpWithin(
     }
 }
 
+private data class NativeWebpTier(
+    val quality: Float,
+    val alphaQuality: Int,
+    val minimizeSize: Boolean,
+    val method: Int = 3,
+)
+
+private fun encodeWithTier(
+    rgbaFrames: List<ByteArray>,
+    width: Int,
+    height: Int,
+    frameDurationMs: Int,
+    tier: NativeWebpTier,
+): ByteArray? =
+    NativeWebpAnim.encodeRgbaFrames(
+        frames = rgbaFrames,
+        width = width,
+        height = height,
+        frameDurationMs = frameDurationMs,
+        quality = tier.quality,
+        alphaQuality = tier.alphaQuality,
+        minimizeSize = tier.minimizeSize,
+        allowMixed = false,
+        useSharpYuv = true,
+        method = tier.method,
+    )
+
+private val NATIVE_HQ_TIERS = arrayOf(
+    NativeWebpTier(quality = 90f, alphaQuality = 90, minimizeSize = false, method = 3),
+    NativeWebpTier(quality = 80f, alphaQuality = 84, minimizeSize = false, method = 3),
+    NativeWebpTier(quality = 70f, alphaQuality = 78, minimizeSize = false, method = 3),
+    NativeWebpTier(quality = 58f, alphaQuality = 70, minimizeSize = false, method = 3),
+    NativeWebpTier(quality = 46f, alphaQuality = 62, minimizeSize = true, method = 3),
+)
+
+private val NATIVE_WA_TIERS = arrayOf(
+    NativeWebpTier(quality = 84f, alphaQuality = 80, minimizeSize = false, method = 3),
+    NativeWebpTier(quality = 74f, alphaQuality = 75, minimizeSize = false, method = 3),
+    NativeWebpTier(quality = 62f, alphaQuality = 70, minimizeSize = false, method = 3),
+    NativeWebpTier(quality = 48f, alphaQuality = 62, minimizeSize = false, method = 3),
+    NativeWebpTier(quality = 34f, alphaQuality = 52, minimizeSize = true, method = 3),
+)
+
+private val NATIVE_DECIMATED_TIERS = arrayOf(
+    NativeWebpTier(quality = 76f, alphaQuality = 75, minimizeSize = false, method = 3),
+    NativeWebpTier(quality = 60f, alphaQuality = 65, minimizeSize = false, method = 3),
+    NativeWebpTier(quality = 44f, alphaQuality = 55, minimizeSize = true, method = 3),
+)
+
 private fun compressLossyWebp(bitmap: Bitmap, quality: Int, out: ByteArrayOutputStream): Boolean =
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
         bitmap.compress(Bitmap.CompressFormat.WEBP_LOSSY, quality, out)
@@ -292,7 +417,7 @@ private fun compressLossyWebp(bitmap: Bitmap, quality: Int, out: ByteArrayOutput
     }
 
 private const val ALPHA_CUTOFF = 5
-private val ANIM_QUALITIES = intArrayOf(72, 54, 38, 25, 16)
+private val ANIM_QUALITIES = intArrayOf(88, 78, 68, 56, 44, 32, 22)
 
 private fun readLe24(bytes: ByteArray, offset: Int): Int =
     (bytes[offset].toInt() and 0xFF) or

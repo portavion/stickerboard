@@ -36,7 +36,7 @@ enum class DeliveryVariant(val tag: String, val ext: String) {
     WhatsAppWebp("wa512", "wasticker"),
     SquareWebp512("sq512a", "webp"),
     FitWebp512("fit512", "webp"),
-    AnimatedGif("anim", "gif"),
+    AnimatedGif("anim448", "gif"),
     Png("png", "png"),
 }
 
@@ -45,9 +45,9 @@ data class DeliveryPlan(val variant: DeliveryVariant, val mime: String)
 
 /** Outbound representation produced when baking a send-time [StickerFx]. */
 enum class FxDeliveryKind(val tag: String, val ext: String, val sizePx: Int) {
-    WhatsAppAnimatedWebp("wa512", "wasticker", STICKER_SIZE_PX),
-    AnimatedWebp("anim512", "webp", STICKER_SIZE_PX),
-    AnimatedGif("anim288", "gif", 288),
+    WhatsAppAnimatedWebp("wa512v2", "wasticker", STICKER_SIZE_PX),
+    AnimatedWebp("anim512hq", "webp", STICKER_SIZE_PX),
+    AnimatedGif("anim448", "gif", 448),
     StaticPng("static512", "png", STICKER_SIZE_PX),
 }
 

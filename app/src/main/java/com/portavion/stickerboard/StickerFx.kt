@@ -19,6 +19,9 @@ enum class StickerFx(
     val frameCount: Int,
     val loopMs: Int,
     val needsSdf: Boolean,
+    val padMaxW: Float,
+    val padMaxH: Float,
+    val padTopBias: Float,
 ) {
     None(
         id = "none",
@@ -29,6 +32,9 @@ enum class StickerFx(
         frameCount = 1,
         loopMs = 0,
         needsSdf = false,
+        padMaxW = 1.0f,
+        padMaxH = 1.0f,
+        padTopBias = 0.50f,
     ),
     Hellfire(
         id = "hellfire",
@@ -36,9 +42,12 @@ enum class StickerFx(
         badge = "\uD83D\uDD25",
         colorA = 0xFF5A0A,
         colorB = 0x8A0C04,
-        frameCount = 36,
-        loopMs = 1440,
+        frameCount = 28,
+        loopMs = 1400,
         needsSdf = true,
+        padMaxW = 0.74f,
+        padMaxH = 0.70f,
+        padTopBias = 0.52f,
     ),
     LoveCrush(
         id = "love_hearts",
@@ -46,9 +55,12 @@ enum class StickerFx(
         badge = "\uD83D\uDC95",
         colorA = 0xFF66A3,
         colorB = 0xCC1055,
-        frameCount = 36,
-        loopMs = 1440,
+        frameCount = 28,
+        loopMs = 1400,
         needsSdf = true,
+        padMaxW = 0.76f,
+        padMaxH = 0.74f,
+        padTopBias = 0.48f,
     ),
     Kirakira(
         id = "sparkle_glint",
@@ -56,9 +68,12 @@ enum class StickerFx(
         badge = "\u2728",
         colorA = 0xFFE366,
         colorB = 0xFF7CE5,
-        frameCount = 36,
-        loopMs = 1440,
+        frameCount = 28,
+        loopMs = 1400,
         needsSdf = true,
+        padMaxW = 0.78f,
+        padMaxH = 0.78f,
+        padTopBias = 0.50f,
     ),
     Polychrome(
         id = "balatro_foil",
@@ -66,9 +81,12 @@ enum class StickerFx(
         badge = "\uD83C\uDCCF",
         colorA = 0xFF5CD6,
         colorB = 0x4DF0FF,
-        frameCount = 36,
-        loopMs = 1440,
+        frameCount = 28,
+        loopMs = 1400,
         needsSdf = false,
+        padMaxW = 0.90f,
+        padMaxH = 0.90f,
+        padTopBias = 0.50f,
     ),
     Glitch(
         id = "glitch_vhs",
@@ -76,9 +94,12 @@ enum class StickerFx(
         badge = "\uD83D\uDCFA",
         colorA = 0xFF1E7A,
         colorB = 0x00F0FF,
-        frameCount = 36,
-        loopMs = 1440,
+        frameCount = 28,
+        loopMs = 1400,
         needsSdf = false,
+        padMaxW = 0.84f,
+        padMaxH = 0.92f,
+        padTopBias = 0.50f,
     ),
     AcidMelt(
         id = "acid_melt",
@@ -86,9 +107,12 @@ enum class StickerFx(
         badge = "\uD83E\uDEE0",
         colorA = 0xC26BFF,
         colorB = 0x42F5D7,
-        frameCount = 36,
-        loopMs = 1440,
+        frameCount = 28,
+        loopMs = 1400,
         needsSdf = false,
+        padMaxW = 0.88f,
+        padMaxH = 0.84f,
+        padTopBias = 0.34f,
     ),
     Intensifies(
         id = "intensifies",
@@ -99,6 +123,9 @@ enum class StickerFx(
         frameCount = 25,
         loopMs = 1000,
         needsSdf = false,
+        padMaxW = 0.88f,
+        padMaxH = 0.88f,
+        padTopBias = 0.50f,
     );
 
     /** Per-frame duration in milliseconds for animated WebP encoding. */
@@ -106,15 +133,15 @@ enum class StickerFx(
         get() = if (frameCount <= 1) 0 else (loopMs / frameCount).coerceAtLeast(40)
 
     /**
-     * Per-frame duration in milliseconds for animated GIF89a encoding (20 ms = 50 FPS, matching
-     * Glide's `MIN_FRAME_DELAY = 2` centiseconds for near-1:1 smoothness with the live preview).
+     * Per-frame duration in milliseconds for animated GIF89a encoding (centisecond-aligned 20–25 FPS
+     * so GIFs can afford 448×448 resolution and per-frame palettes without excessive size).
      */
     val gifFrameDurationMs: Int
-        get() = if (loopMs <= 0) 0 else GIF_FRAME_DURATION_MS
+        get() = if (loopMs <= 0) 0 else frameDurationMs
 
-    /** Number of frames rendered for animated GIF89a encoding across [loopMs] at 50 FPS. */
+    /** Number of frames rendered for animated GIF89a encoding across [loopMs]. */
     val gifFrameCount: Int
-        get() = if (loopMs <= 0) 1 else (loopMs / GIF_FRAME_DURATION_MS).coerceAtLeast(1)
+        get() = if (loopMs <= 0) 1 else (loopMs / gifFrameDurationMs).coerceAtLeast(1)
 
     /** GLSL ES 3.00 fragment shader source for this effect. */
     fun fragmentShader(): String = FX_COMMON_GLSL + "\n" + when (this) {
@@ -129,8 +156,6 @@ enum class StickerFx(
     }
 
     companion object {
-        private const val GIF_FRAME_DURATION_MS = 20
-
         /** All selectable effects excluding [None]. */
         val effects: List<StickerFx> get() = entries.filter { it != None }
 
@@ -259,7 +284,9 @@ float loopFbm(vec2 p, vec2 vel, float loopT) {
 
 vec4 sampleSticker(vec2 uv) {
   if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) return vec4(0.0);
-  return texture(uTex, uv);
+  vec4 p = texture(uTex, uv);
+  if (p.a < 1e-4) return vec4(0.0);
+  return vec4(clamp(p.rgb / p.a, 0.0, 1.0), p.a);
 }
 
 vec4 sampleSdf(vec2 uv) {

@@ -74,7 +74,7 @@ private fun isZipMagic(header: ByteArray): Boolean =
 
 data class ImageFile(val file: File, val format: ImageFormat)
 
-data class Sticker(val original: ImageFile, val look: ImageFile?) {
+data class Sticker(val original: ImageFile, val look: ImageFile?, val fx: StickerFx = StickerFx.None) {
     val sent: ImageFile get() = look ?: original
     val stem: String get() = original.file.nameWithoutExtension
     val editable: Boolean get() = original.format != ImageFormat.GIF
@@ -118,7 +118,17 @@ class StickerStore(private val root: File, private val scratch: File) {
                     pngLook.isFile -> ImageFile(pngLook, ImageFormat.PNG)
                     else -> null
                 }
-                Sticker(original, look)
+                val fxFile = File(looksDir, "$stem.fx")
+                val fx = if (fxFile.isFile) {
+                    try {
+                        StickerFx.fromId(fxFile.readText().trim())
+                    } catch (_: IOException) {
+                        StickerFx.None
+                    }
+                } else {
+                    StickerFx.None
+                }
+                Sticker(original, look, fx)
             }
             ?: emptyList()
 
@@ -136,8 +146,12 @@ class StickerStore(private val root: File, private val scratch: File) {
 
     internal fun import(input: InputStream): ImportResult = writeOriginal(input, stem = null)
 
-    fun saveLook(sticker: Sticker, pixels: Bitmap): Sticker? =
-        writeLook(sticker, ImageFormat.PNG) { out ->
+    /**
+     * Saves [pixels] as the sticker's lossless PNG look and persists its [fx] recipe metadata so
+     * every chat app can bake fresh output directly from lossless pixels.
+     */
+    fun saveLook(sticker: Sticker, pixels: Bitmap, fx: StickerFx = StickerFx.None): Sticker? =
+        writeLook(sticker, ImageFormat.PNG, fx) { out ->
             if (!pixels.compress(Bitmap.CompressFormat.PNG, 100, out)) throw IOException("compress")
         }
 
@@ -150,31 +164,33 @@ class StickerStore(private val root: File, private val scratch: File) {
         webpBytes: ByteArray,
         prebakedGifBytes: ByteArray? = null,
     ): Sticker? {
-        val saved = writeLook(sticker, ImageFormat.WEBP) { it.write(webpBytes) } ?: return null
+        val saved = writeLook(sticker, ImageFormat.WEBP, StickerFx.None) { it.write(webpBytes) } ?: return null
         if (prebakedGifBytes != null) {
             writeDelivery(deliveryFile(saved, DeliveryVariant.AnimatedGif)) { it.write(prebakedGifBytes) }
         }
         return saved
     }
 
-    internal fun saveLook(sticker: Sticker, lookStream: InputStream): Sticker? {
+    internal fun saveLook(sticker: Sticker, lookStream: InputStream, fx: StickerFx = StickerFx.None): Sticker? {
         val header = ByteArray(12)
         val (input, filled) = peek(lookStream, header) ?: return null
         val format = ImageFormat.sniff(header.copyOf(filled))
         if (format != ImageFormat.PNG && format != ImageFormat.WEBP) return null
-        return writeLook(sticker, format) { input.copyTo(it) }
+        return writeLook(sticker, format, fx) { input.copyTo(it) }
     }
 
     fun clearLook(sticker: Sticker): Sticker {
         File(looksDir, "${sticker.stem}.png").delete()
         File(looksDir, "${sticker.stem}.webp").delete()
+        File(looksDir, "${sticker.stem}.fx").delete()
         sweepDelivery(sticker.stem)
-        return Sticker(sticker.original, look = null)
+        return Sticker(sticker.original, look = null, fx = StickerFx.None)
     }
 
     fun delete(sticker: Sticker) {
         File(looksDir, "${sticker.stem}.png").delete()
         File(looksDir, "${sticker.stem}.webp").delete()
+        File(looksDir, "${sticker.stem}.fx").delete()
         sticker.original.file.delete()
         sweepTmp(sticker.stem)
         sweepDelivery(sticker.stem)
@@ -207,15 +223,10 @@ class StickerStore(private val root: File, private val scratch: File) {
         val dest = fxDeliveryFile(sticker, fx, kind)
         if (dest.isFile) return dest
 
-        if (kind == FxDeliveryKind.WhatsAppAnimatedWebp || kind == FxDeliveryKind.AnimatedWebp) {
-            val siblingKind = if (kind == FxDeliveryKind.WhatsAppAnimatedWebp) {
-                FxDeliveryKind.AnimatedWebp
-            } else {
-                FxDeliveryKind.WhatsAppAnimatedWebp
-            }
-            val sibling = fxDeliveryFile(sticker, fx, siblingKind)
-            if (sibling.isFile) {
-                return writeDelivery(dest) { out -> sibling.inputStream().use { it.copyTo(out) } }
+        if (kind == FxDeliveryKind.WhatsAppAnimatedWebp) {
+            val hqSibling = fxDeliveryFile(sticker, fx, FxDeliveryKind.AnimatedWebp)
+            if (hqSibling.isFile && hqSibling.length() <= MAX_ANIMATED_WEBP_BYTES) {
+                return writeDelivery(dest) { out -> hqSibling.inputStream().use { it.copyTo(out) } }
             }
         }
 
@@ -244,9 +255,37 @@ class StickerStore(private val root: File, private val scratch: File) {
             return file
         }
 
-        val frameCount = if (kind == FxDeliveryKind.StaticPng) 1 else fx.frameCount
+        if (kind == FxDeliveryKind.WhatsAppAnimatedWebp || kind == FxDeliveryKind.AnimatedWebp) {
+            val rgbaFrames = try {
+                baker.bakeRgbaFrames(decoded, fx, size = kind.sizePx, frameCount = fx.frameCount)
+            } finally {
+                decoded.recycle()
+            } ?: return null
+            val bakeMs = SystemClock.uptimeMillis() - t0
+            val tEnc = SystemClock.uptimeMillis()
+            val maxBytes = if (kind == FxDeliveryKind.WhatsAppAnimatedWebp) {
+                MAX_ANIMATED_WEBP_BYTES
+            } else {
+                MAX_HIGH_RES_ANIMATED_WEBP_BYTES
+            }
+            val bytes = encodeAnimatedWebpRgbaWithin(
+                rgbaFrames = rgbaFrames,
+                canvasWidth = kind.sizePx,
+                canvasHeight = kind.sizePx,
+                frameDurationMs = fx.frameDurationMs,
+                maxBytes = maxBytes,
+            ) ?: return null
+            val file = writeDelivery(dest) { it.write(bytes) }
+            val encMs = SystemClock.uptimeMillis() - tEnc
+            Log.d(
+                "stickerboard-fx",
+                "fx=${fx.id} kind=${kind.tag} native=${NativeWebpAnim.isAvailable} frames=${rgbaFrames.size} bakeMs=$bakeMs encMs=$encMs totalMs=${bakeMs + encMs} bytes=${file?.length() ?: -1}",
+            )
+            return file
+        }
+
         val frames = try {
-            baker.bakeFrames(decoded, fx, size = kind.sizePx, frameCount = frameCount)
+            baker.bakeFrames(decoded, fx, size = kind.sizePx, frameCount = 1)
         } finally {
             decoded.recycle()
         } ?: return null
@@ -254,24 +293,9 @@ class StickerStore(private val root: File, private val scratch: File) {
 
         val tEnc = SystemClock.uptimeMillis()
         return try {
-            val file = when (kind) {
-                FxDeliveryKind.WhatsAppAnimatedWebp, FxDeliveryKind.AnimatedWebp -> {
-                    val bytes = encodeAnimatedWebpWithin(
-                        frames = frames,
-                        canvasWidth = kind.sizePx,
-                        canvasHeight = kind.sizePx,
-                        frameDurationMs = fx.frameDurationMs,
-                        maxBytes = MAX_ANIMATED_WEBP_BYTES,
-                    ) ?: return null
-                    writeDelivery(dest) { it.write(bytes) }
-                }
-                FxDeliveryKind.StaticPng -> {
-                    val still = frames.first()
-                    writeDelivery(dest) { out ->
-                        if (!still.compress(Bitmap.CompressFormat.PNG, 100, out)) throw IOException("compress")
-                    }
-                }
-                FxDeliveryKind.AnimatedGif -> error("handled above")
+            val still = frames.first()
+            val file = writeDelivery(dest) { out ->
+                if (!still.compress(Bitmap.CompressFormat.PNG, 100, out)) throw IOException("compress")
             }
             val encMs = SystemClock.uptimeMillis() - tEnc
             Log.d(
@@ -349,7 +373,14 @@ class StickerStore(private val root: File, private val scratch: File) {
 
     internal fun export(out: OutputStream): Int {
         val stickers = list()
-        zipFiles(root, stickers.flatMap { listOfNotNull(it.original.file, it.look?.file) }, out)
+        val files = stickers.flatMap { sticker ->
+            listOfNotNull(
+                sticker.original.file,
+                sticker.look?.file,
+                File(looksDir, "${sticker.stem}.fx").takeIf { it.isFile },
+            )
+        }
+        zipFiles(root, files, out)
         return stickers.size
     }
 
@@ -408,7 +439,7 @@ class StickerStore(private val root: File, private val scratch: File) {
         if (r !is ImportResult.Saved) return r
         r.sticker.original.file.setLastModified(source.original.file.lastModified())
         val look = source.look?.let { l ->
-            l.file.inputStream().use { saveLook(r.sticker, it) }?.also { saved ->
+            l.file.inputStream().use { saveLook(r.sticker, it, fx = source.fx) }?.also { saved ->
                 saved.look?.file?.setLastModified(l.file.lastModified())
             }
         }
@@ -460,10 +491,16 @@ class StickerStore(private val root: File, private val scratch: File) {
         }
     }
 
-    private fun writeLook(sticker: Sticker, format: ImageFormat, write: (OutputStream) -> Unit): Sticker? {
+    private fun writeLook(
+        sticker: Sticker,
+        format: ImageFormat,
+        fx: StickerFx,
+        write: (OutputStream) -> Unit,
+    ): Sticker? {
         if (!sticker.original.file.isFile) return null
         val dest = File(looksDir, "${sticker.stem}.${format.ext}")
         val stale = File(looksDir, "${sticker.stem}.${if (format == ImageFormat.PNG) "webp" else "png"}")
+        val fxFile = File(looksDir, "${sticker.stem}.fx")
         val tmp = File(looksDir, "${dest.name}.tmp")
         return try {
             tmp.outputStream().use { write(it) }
@@ -471,10 +508,20 @@ class StickerStore(private val root: File, private val scratch: File) {
                 tmp.delete()
                 return null
             }
+            if (fx != StickerFx.None) {
+                val fxTmp = File(looksDir, "${fxFile.name}.tmp")
+                fxTmp.writeText(fx.id)
+                if (!fxTmp.renameTo(fxFile)) {
+                    fxTmp.delete()
+                    return null
+                }
+            } else {
+                fxFile.delete()
+            }
             stale.delete()
             sweepTmp(sticker.stem)
             sweepDelivery(sticker.stem)
-            Sticker(sticker.original, ImageFile(dest, format))
+            Sticker(sticker.original, ImageFile(dest, format), fx)
         } catch (_: IOException) {
             tmp.delete()
             null
@@ -487,7 +534,8 @@ class StickerStore(private val root: File, private val scratch: File) {
             !File(dir, "$stem.gif").exists() &&
             !File(dir, "$stem.jpg").exists() &&
             !File(looksDir, "$stem.png").exists() &&
-            !File(looksDir, "$stem.webp").exists()
+            !File(looksDir, "$stem.webp").exists() &&
+            !File(looksDir, "$stem.fx").exists()
 
     private fun deliveryFile(sticker: Sticker, variant: DeliveryVariant): File {
         val sent = sticker.sent.file
@@ -555,7 +603,7 @@ class StickerStore(private val root: File, private val scratch: File) {
             val w = bounds.outWidth.coerceAtLeast(1)
             val h = bounds.outHeight.coerceAtLeast(1)
             var sample = 1
-            while (w / sample > maxPx || h / sample > maxPx) sample *= 2
+            while (maxOf(w, h) / (sample * 2) >= maxPx) sample *= 2
             val stored = BitmapFactory.decodeFile(
                 path,
                 BitmapFactory.Options().apply { inSampleSize = sample }

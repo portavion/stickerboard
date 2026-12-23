@@ -959,6 +959,18 @@ fun LibraryScreen(state: LibraryState) {
                                     .padding(horizontal = 5.dp, vertical = 2.dp),
                             )
                         }
+                        if (sticker.fx != StickerFx.None) {
+                            Text(
+                                sticker.fx.badge,
+                                style = MaterialTheme.typography.labelSmall,
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .padding(6.dp)
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(colors.surfaceContainerLowest)
+                                    .padding(horizontal = 4.dp, vertical = 1.dp),
+                            )
+                        }
                         // Everything on Favourites is pinned, so only the other shelves mark pins.
                         if (ranked.pinned && ranked !is Ranked.Favourite) {
                             Box(

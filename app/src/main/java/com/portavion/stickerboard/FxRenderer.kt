@@ -23,17 +23,22 @@ import java.nio.FloatBuffer
 import kotlin.math.roundToInt
 
 /**
- * Pads [source] into a square `[size] x [size]` transparent bitmap with generous margin so
- * animated flames, hearts, sparkles, and glitch shifts never clip at the canvas edges.
+ * Pads [source] into a square `[size] x [size]` transparent bitmap using [fx]'s effect-specific
+ * safe margins so outer effects never clip while tight-silhouette effects preserve maximum subject
+ * resolution.
  */
-internal fun padStickerForFx(source: Bitmap, size: Int): Bitmap {
-    val maxW = size * 0.68f
-    val maxH = size * 0.64f
+internal fun padStickerForFx(
+    source: Bitmap,
+    size: Int,
+    fx: StickerFx = StickerFx.Hellfire,
+): Bitmap {
+    val maxW = size * fx.padMaxW
+    val maxH = size * fx.padMaxH
     val scale = minOf(maxW / source.width, maxH / source.height)
     val dstW = (source.width * scale).roundToInt().coerceIn(1, size)
     val dstH = (source.height * scale).roundToInt().coerceIn(1, size)
     val left = ((size - dstW) * 0.5f).roundToInt()
-    val top = ((size - dstH) * 0.45f).roundToInt()
+    val top = ((size - dstH) * fx.padTopBias).roundToInt().coerceIn(0, size - dstH)
     val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     return Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888).also { out ->
         Canvas(out).drawBitmap(source, null, Rect(left, top, left + dstW, top + dstH), paint)
@@ -41,35 +46,35 @@ internal fun padStickerForFx(source: Bitmap, size: Int): Bitmap {
 }
 
 /**
- * Offscreen OpenGL ES 3.00 renderer that bakes a [StickerFx] onto a sticker bitmap as either an
- * animated 512x512 WebP sequence or a single static frame.
+ * Offscreen OpenGL ES 3.00 renderer that bakes a [StickerFx] onto a sticker bitmap as straight
+ * RGBA8 frames, ARGB int arrays, or [Bitmap]s.
  *
- * Call [bakeFrames] on a background thread (e.g. the keyboard's delivery executor) and [release]
- * when shutting down.
+ * Call on a background thread (e.g. the keyboard's delivery executor) and [release] when shutting
+ * down.
  */
 class FxBaker {
     private var engine: GlFxEngine? = null
 
     /**
-     * Renders [frameCount] evenly spaced ARGB frames of [fx] applied to [source] at
-     * `[size] x [size]` without intermediate [Bitmap] allocations. Returns null if EGL / GLES 3.0
-     * initialization fails on the device.
+     * Renders [frameCount] evenly spaced straight RGBA8 frames (`size * size * 4` bytes each) of
+     * [fx] applied to [source] at `[size] x [size]` directly from GL without intermediate [Bitmap]
+     * premultiply/unpremultiply roundtrips. Returns null if EGL / GLES 3.0 initialization fails.
      */
-    fun bakeArgbFrames(
+    fun bakeRgbaFrames(
         source: Bitmap,
         fx: StickerFx,
         size: Int = STICKER_SIZE_PX,
         frameCount: Int = fx.frameCount,
-    ): List<IntArray>? {
+    ): List<ByteArray>? {
         val gl = ensureEngine(size) ?: return null
         if (!gl.makeCurrent()) return null
-        val padded = padStickerForFx(source, size)
+        val padded = padStickerForFx(source, size, fx)
         return try {
             gl.uploadSticker(padded, computeSdf = fx.needsSdf)
             val count = frameCount.coerceAtLeast(1)
-            val readBuf = ByteBuffer.allocateDirect(size * size * 4).order(ByteOrder.nativeOrder())
-            val raw = ByteArray(size * size * 4)
-            val frames = ArrayList<IntArray>(count)
+            val byteLen = size * size * 4
+            val readBuf = ByteBuffer.allocateDirect(byteLen).order(ByteOrder.nativeOrder())
+            val frames = ArrayList<ByteArray>(count)
             for (i in 0 until count) {
                 val loopT = i.toFloat() / count.toFloat()
                 gl.draw(
@@ -83,10 +88,9 @@ class FxBaker {
                 readBuf.position(0)
                 GLES30.glReadPixels(0, 0, size, size, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, readBuf)
                 readBuf.position(0)
+                val raw = ByteArray(byteLen)
                 readBuf.get(raw)
-                val argb = IntArray(size * size)
-                rgbaBytesToArgbInts(raw, argb)
-                frames += argb
+                frames += raw
             }
             frames
         } catch (t: Throwable) {
@@ -96,6 +100,21 @@ class FxBaker {
             padded.recycle()
         }
     }
+
+    /**
+     * Renders [frameCount] evenly spaced ARGB frames of [fx] applied to [source] at
+     * `[size] x [size]` without intermediate [Bitmap] allocations. Returns null if EGL / GLES 3.0
+     * initialization fails on the device.
+     */
+    fun bakeArgbFrames(
+        source: Bitmap,
+        fx: StickerFx,
+        size: Int = STICKER_SIZE_PX,
+        frameCount: Int = fx.frameCount,
+    ): List<IntArray>? =
+        bakeRgbaFrames(source, fx, size, frameCount)?.map { raw ->
+            IntArray(size * size).also { rgbaBytesToArgbInts(raw, it) }
+        }
 
     /**
      * Renders [frameCount] evenly spaced [Bitmap] frames of [fx] applied to [source] at
@@ -164,7 +183,15 @@ class FxPreviewView(context: Context, private val backdropColor: Int) :
     /** Switches the active shader effect immediately. */
     fun setFx(fx: StickerFx) {
         if (currentFx == fx) return
+        val prev = currentFx
         currentFx = fx
+        if (prev.padMaxW != fx.padMaxW ||
+            prev.padMaxH != fx.padMaxH ||
+            prev.padTopBias != fx.padTopBias ||
+            (fx.needsSdf && !prev.needsSdf)
+        ) {
+            stickerDirty = true
+        }
         startUptimeMs = SystemClock.uptimeMillis()
     }
 
@@ -223,19 +250,19 @@ class FxPreviewView(context: Context, private val backdropColor: Int) :
         if (!running) return
         val gl = engine ?: return
         if (!gl.makeCurrent()) return
+        val fx = currentFx
         if (stickerDirty) {
             val src = pendingSticker
             if (src != null) {
                 stickerDirty = false
-                val padded = padStickerForFx(src, PREVIEW_TEX_SIZE)
+                val padded = padStickerForFx(src, PREVIEW_TEX_SIZE, fx)
                 try {
-                    gl.uploadSticker(padded, computeSdf = true)
+                    gl.uploadSticker(padded, computeSdf = fx.needsSdf)
                 } finally {
                     padded.recycle()
                 }
             }
         }
-        val fx = currentFx
         val loopMs = if (fx.loopMs > 0) fx.loopMs else 2400
         val elapsed = (SystemClock.uptimeMillis() - startUptimeMs).coerceAtLeast(0L)
         val loopT = (elapsed % loopMs).toFloat() / loopMs.toFloat()
@@ -255,7 +282,7 @@ class FxPreviewView(context: Context, private val backdropColor: Int) :
 
     companion object {
         private const val TAG = "stickerboard-fx"
-        private const val PREVIEW_TEX_SIZE = 256
+        private const val PREVIEW_TEX_SIZE = 512
         private const val FRAME_INTERVAL_MS = 16L
     }
 }
@@ -309,7 +336,7 @@ private class GlFxEngine private constructor(
         val h = padded.height
         val argb = IntArray(w * h)
         padded.getPixels(argb, 0, w, 0, 0, w, h)
-        val rgba = argbIntsToRgbaBytes(argb)
+        val rgba = argbIntsToPremulRgbaBytes(argb)
         val texBuf = ByteBuffer.allocateDirect(rgba.size).order(ByteOrder.nativeOrder()).apply {
             put(rgba)
             position(0)
@@ -324,17 +351,16 @@ private class GlFxEngine private constructor(
         hasSticker = true
 
         if (computeSdf) {
-            // Compute the EDT at <= 256px (4x fewer pixels than 512px) and rely on GL_LINEAR
-            // hardware filtering for smooth upsampling.
-            val sdfW = if (w > 256) w / 2 else w
-            val sdfH = if (h > 256) h / 2 else h
+            val sdfW = minOf(w, 256)
+            val sdfH = minOf(h, 256)
             val sdfArgb = if (sdfW == w && sdfH == h) {
                 argb
             } else {
-                IntArray(sdfW * sdfH) { idx ->
-                    val sx = (idx % sdfW) * 2
-                    val sy = (idx / sdfW) * 2
-                    argb[sy * w + sx]
+                val scaled = Bitmap.createScaledBitmap(padded, sdfW, sdfH, true)
+                try {
+                    IntArray(sdfW * sdfH).also { scaled.getPixels(it, 0, sdfW, 0, 0, sdfW, sdfH) }
+                } finally {
+                    if (scaled !== padded) scaled.recycle()
                 }
             }
             val sdfBytes = buildFxSdfRgba(sdfArgb, sdfW, sdfH)
@@ -557,15 +583,31 @@ private class GlFxEngine private constructor(
     }
 }
 
-private fun argbIntsToRgbaBytes(argb: IntArray): ByteArray {
+private fun argbIntsToPremulRgbaBytes(argb: IntArray): ByteArray {
     val out = ByteArray(argb.size * 4)
     for (i in argb.indices) {
         val c = argb[i]
+        val a = (c ushr 24) and 0xFF
         val o = i * 4
-        out[o] = ((c ushr 16) and 0xFF).toByte()
-        out[o + 1] = ((c ushr 8) and 0xFF).toByte()
-        out[o + 2] = (c and 0xFF).toByte()
-        out[o + 3] = ((c ushr 24) and 0xFF).toByte()
+        if (a == 0) {
+            out[o] = 0
+            out[o + 1] = 0
+            out[o + 2] = 0
+            out[o + 3] = 0
+        } else if (a == 255) {
+            out[o] = ((c ushr 16) and 0xFF).toByte()
+            out[o + 1] = ((c ushr 8) and 0xFF).toByte()
+            out[o + 2] = (c and 0xFF).toByte()
+            out[o + 3] = 255.toByte()
+        } else {
+            val r = (c ushr 16) and 0xFF
+            val g = (c ushr 8) and 0xFF
+            val b = c and 0xFF
+            out[o] = ((r * a + 127) / 255).toByte()
+            out[o + 1] = ((g * a + 127) / 255).toByte()
+            out[o + 2] = ((b * a + 127) / 255).toByte()
+            out[o + 3] = a.toByte()
+        }
     }
     return out
 }

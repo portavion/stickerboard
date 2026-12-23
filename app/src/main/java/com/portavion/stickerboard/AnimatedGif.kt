@@ -6,30 +6,41 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Rect
 import java.io.ByteArrayOutputStream
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * Pure-Kotlin GIF89a animated encoder for chat apps (such as Signal) that animate `image/gif`
- * via `commitContent` but flatten animated `image/webp` attachments into static images.
+ * Pure-Kotlin GIF89a animated encoder for chat apps (such as Signal and Messenger) that animate
+ * `image/gif` via `commitContent` but flatten animated `image/webp` attachments.
  *
- * Builds an adaptive 255-color median-cut palette from the actual frames (index 255 reserved for
- * transparency) and indexes pixels in O(1) via a 5-bit RGB lookup table with clean alpha matting
- * so semi-transparent glow edges never turn into harsh neon fringes.
+ * Uses per-frame 255-color Local Color Tables (median-cut in RGB565), ordered 4x4 Bayer alpha
+ * dithering with unmatted edge colors so glows and soft shadows survive on both light and dark
+ * chat themes, ordered 4x4 Bayer color dithering through an RGB565 lookup table, and exact
+ * inter-frame transparency delta encoding (`disposal=1`) whenever no opaque pixel clears back to
+ * transparent.
  */
 object AnimatedGif {
     private const val TRANSPARENT_INDEX = 255
     private const val MAX_COLORS = 255
-    private const val GIF_MAX_DIM = 360
-    private const val ALPHA_CUTOFF = 115
+    private const val GIF_MAX_DIM = 448
+    private const val ALPHA_MIN = 18
+    private const val ALPHA_SOLID = 240
+    private const val RGB565_SIZE = 32 * 64 * 32
 
-    private val BAYER_2X2 = intArrayOf(
-        -6, 2,
-        6, -2,
+    private val BAYER_4X4 = intArrayOf(
+        0, 8, 2, 10,
+        12, 4, 14, 6,
+        3, 11, 1, 9,
+        15, 7, 13, 5,
     )
+
+    private val COLOR_DITHER_RB = IntArray(16) { i -> ((BAYER_4X4[i] - 7.5f) * 0.9f).roundToInt() }
+    private val COLOR_DITHER_G = IntArray(16) { i -> ((BAYER_4X4[i] - 7.5f) * 0.5f).roundToInt() }
 
     /**
      * Encodes ARGB [frames] (each of size `[width] x [height]`) into a looping GIF89a byte array
-     * with an adaptive 255-color palette, transparency, and [frameDurationMs] delay.
+     * with per-frame 255-color Local Color Tables, alpha-dithered transparency, and
+     * [frameDurationMs] delay.
      */
     fun encodeArgbFrames(
         frames: List<IntArray>,
@@ -39,29 +50,17 @@ object AnimatedGif {
     ): ByteArray {
         require(frames.isNotEmpty() && width > 0 && height > 0)
 
-        val paletteRgb = buildMedianCutPalette(frames)
-        val lut = IntArray(32 * 32 * 32) { -1 }
-        val pr = IntArray(MAX_COLORS) { (paletteRgb[it] ushr 16) and 0xFF }
-        val pg = IntArray(MAX_COLORS) { (paletteRgb[it] ushr 8) and 0xFF }
-        val pb = IntArray(MAX_COLORS) { paletteRgb[it] and 0xFF }
-        val paletteBytes = ByteArray(256 * 3)
-        for (i in 0 until MAX_COLORS) {
-            val c = paletteRgb[i]
-            paletteBytes[i * 3] = pr[i].toByte()
-            paletteBytes[i * 3 + 1] = pg[i].toByte()
-            paletteBytes[i * 3 + 2] = pb[i].toByte()
-        }
+        val out = ByteArrayOutputStream(frames.size * width * height / 5 + 4096)
 
-        val out = ByteArrayOutputStream(frames.size * width * height / 4 + 1024)
-
-        // GIF89a header + Logical Screen Descriptor (256-entry Global Color Table)
+        // GIF89a header + Logical Screen Descriptor (minimal 2-entry Global Color Table; each
+        // frame carries its own 256-entry Local Color Table).
         out.writeAscii("GIF89a")
         out.writeLe16(width)
         out.writeLe16(height)
-        out.write(0xF7)
-        out.write(TRANSPARENT_INDEX)
+        out.write(0xF0)
         out.write(0)
-        out.write(paletteBytes)
+        out.write(0)
+        out.write(ByteArray(6))
 
         // NETSCAPE2.0 application extension for infinite looping
         out.write(0x21)
@@ -74,36 +73,177 @@ object AnimatedGif {
         out.write(0)
 
         val delayCs = ((frameDurationMs + 5) / 10).coerceIn(2, 65535)
-        for (argb in frames) {
-            val rect = tightVisibleBounds(argb, width, height)
-            val indices = ByteArray(rect.width * rect.height)
-            quantizeRectWithLut(argb, width, rect, lut, pr, pg, pb, indices)
+        val n = width * height
 
-            // Graphic Control Extension: disposal=2 (restore background), transparent flag=1
+        val visibility = frames.map { argb ->
+            BooleanArray(n).also { vis ->
+                for (y in 0 until height) {
+                    val row = y * width
+                    val bRow = (y and 3) shl 2
+                    for (x in 0 until width) {
+                        vis[row + x] = isPixelVisible(argb[row + x] ushr 24, bRow or (x and 3))
+                    }
+                }
+            }
+        }
+
+        // Frame i can keep its pixels on canvas (disposal=1) only if frame i+1 never turns any
+        // currently-visible canvas pixel back to transparent.
+        val keepForNext = BooleanArray(frames.size)
+        for (i in 0 until frames.size - 1) {
+            val curVis = visibility[i]
+            val nextVis = visibility[i + 1]
+            var clearsAny = false
+            for (p in 0 until n) {
+                if (curVis[p] && !nextVis[p]) {
+                    clearsAny = true
+                    break
+                }
+            }
+            keepForNext[i] = !clearsAny
+        }
+
+        val hist = IntArray(RGB565_SIZE)
+        val lut = IntArray(RGB565_SIZE)
+        val lutStamp = IntArray(RGB565_SIZE)
+        var stamp = 0
+        val paletteBytes = ByteArray(256 * 3)
+        val pr = IntArray(MAX_COLORS)
+        val pg = IntArray(MAX_COLORS)
+        val pb = IntArray(MAX_COLORS)
+        val canvasRgb = IntArray(n)
+        val canvasValid = BooleanArray(n)
+        val frameIndices = ByteArray(n)
+
+        for (i in frames.indices) {
+            val argb = frames[i]
+            val vis = visibility[i]
+            val preservePrev = i > 0 && keepForNext[i - 1]
+            if (!preservePrev) {
+                canvasValid.fill(false)
+            }
+
+            val paletteRgb = buildFramePalette(argb, vis, hist)
+            for (cIdx in 0 until MAX_COLORS) {
+                val c = paletteRgb[cIdx]
+                val r = (c ushr 16) and 0xFF
+                val g = (c ushr 8) and 0xFF
+                val b = c and 0xFF
+                pr[cIdx] = r
+                pg[cIdx] = g
+                pb[cIdx] = b
+                paletteBytes[cIdx * 3] = r.toByte()
+                paletteBytes[cIdx * 3 + 1] = g.toByte()
+                paletteBytes[cIdx * 3 + 2] = b.toByte()
+            }
+
+            stamp++
+            var minX = width
+            var minY = height
+            var maxX = -1
+            var maxY = -1
+
+            for (y in 0 until height) {
+                val row = y * width
+                val bRow = (y and 3) shl 2
+                for (x in 0 until width) {
+                    val p = row + x
+                    if (!vis[p]) {
+                        frameIndices[p] = TRANSPARENT_INDEX.toByte()
+                        continue
+                    }
+                    val c = argb[p]
+                    val bIdx = bRow or (x and 3)
+                    val dRb = COLOR_DITHER_RB[bIdx]
+                    val dG = COLOR_DITHER_G[bIdx]
+                    val r = (((c ushr 16) and 0xFF) + dRb).coerceIn(0, 255)
+                    val g = (((c ushr 8) and 0xFF) + dG).coerceIn(0, 255)
+                    val b = ((c and 0xFF) + dRb).coerceIn(0, 255)
+                    val r5 = r ushr 3
+                    val g6 = g ushr 2
+                    val b5 = b ushr 3
+                    val key = (r5 shl 11) or (g6 shl 5) or b5
+                    val idx = if (lutStamp[key] == stamp) {
+                        lut[key]
+                    } else {
+                        val rr = (r5 shl 3) or (r5 ushr 2)
+                        val gg = (g6 shl 2) or (g6 ushr 4)
+                        val bb = (b5 shl 3) or (b5 ushr 2)
+                        var best = 0
+                        var bestDist = Int.MAX_VALUE
+                        for (k in 0 until MAX_COLORS) {
+                            val dr = rr - pr[k]
+                            val dg = gg - pg[k]
+                            val db = bb - pb[k]
+                            val dist = dr * dr * 2 + dg * dg * 4 + db * db
+                            if (dist < bestDist) {
+                                bestDist = dist
+                                best = k
+                            }
+                        }
+                        lut[key] = best
+                        lutStamp[key] = stamp
+                        best
+                    }
+                    val chosenRgb = paletteRgb[idx]
+                    if (preservePrev && canvasValid[p] && rgbClose(canvasRgb[p], chosenRgb)) {
+                        frameIndices[p] = TRANSPARENT_INDEX.toByte()
+                    } else {
+                        frameIndices[p] = idx.toByte()
+                        canvasRgb[p] = chosenRgb
+                        canvasValid[p] = true
+                        if (x < minX) minX = x
+                        if (x > maxX) maxX = x
+                        if (y < minY) minY = y
+                        if (y > maxY) maxY = y
+                    }
+                }
+            }
+
+            val rect = if (maxX < 0) {
+                FrameRect(0, 0, 1, 1)
+            } else {
+                FrameRect(minX, minY, maxX - minX + 1, maxY - minY + 1)
+            }
+
+            val rectIndices = ByteArray(rect.width * rect.height)
+            for (row in 0 until rect.height) {
+                frameIndices.copyInto(
+                    rectIndices,
+                    destinationOffset = row * rect.width,
+                    startIndex = (rect.y + row) * width + rect.x,
+                    endIndex = (rect.y + row) * width + rect.x + rect.width,
+                )
+            }
+
+            // Graphic Control Extension: disposal=1 (leave) if next frame preserves canvas, else
+            // disposal=2 (restore to background); transparent flag=1.
+            val gceFlags = if (keepForNext[i]) 0x05 else 0x09
             out.write(0x21)
             out.write(0xF9)
             out.write(4)
-            out.write(0x09)
+            out.write(gceFlags)
             out.writeLe16(delayCs)
             out.write(TRANSPARENT_INDEX)
             out.write(0)
 
-            // Image Descriptor (tight sub-rect; disposal=2 clears prior frame cleanly)
+            // Image Descriptor with 256-entry Local Color Table (packed = 0x87)
             out.write(0x2C)
             out.writeLe16(rect.x)
             out.writeLe16(rect.y)
             out.writeLe16(rect.width)
             out.writeLe16(rect.height)
-            out.write(0)
+            out.write(0x87)
+            out.write(paletteBytes)
 
-            writeLzwImageData(out, indices, minCodeSize = 8)
+            writeLzwImageData(out, rectIndices, minCodeSize = 8)
         }
 
         out.write(0x3B)
         return out.toByteArray()
     }
 
-    /** Encodes Android [Bitmap] frames, scaling down to [maxDim] when larger to keep GIFs fast and crisp. */
+    /** Encodes Android [Bitmap] frames, scaling down to [maxDim] when larger. */
     fun encodeBitmaps(
         frames: List<Bitmap>,
         frameDurationMs: Int,
@@ -188,30 +328,32 @@ object AnimatedGif {
         }
     }
 
-    private fun buildMedianCutPalette(frames: List<IntArray>): IntArray {
-        val hist = IntArray(32 * 32 * 32)
-        val frameStep = maxOf(1, frames.size / 6)
-        var fIdx = 0
-        while (fIdx < frames.size) {
-            val px = frames[fIdx]
-            var i = 0
-            while (i < px.size) {
-                val c = px[i]
-                val a = c ushr 24
-                if (a >= ALPHA_CUTOFF) {
-                    val m = mattePixel(c, a)
-                    val key = (((m ushr 19) and 31) shl 10) or
-                        (((m ushr 11) and 31) shl 5) or
-                        ((m ushr 3) and 31)
-                    hist[key]++
-                }
-                i += 2
-            }
-            fIdx += frameStep
+    private fun isPixelVisible(alpha: Int, bayerIdx: Int): Boolean {
+        if (alpha >= ALPHA_SOLID) return true
+        if (alpha < ALPHA_MIN) return false
+        return alpha >= ALPHA_MIN + BAYER_4X4[bayerIdx] * 14
+    }
+
+    private fun rgbClose(a: Int, b: Int): Boolean {
+        val dr = abs(((a ushr 16) and 0xFF) - ((b ushr 16) and 0xFF))
+        val dg = abs(((a ushr 8) and 0xFF) - ((b ushr 8) and 0xFF))
+        val db = abs((a and 0xFF) - (b and 0xFF))
+        return dr <= 3 && dg <= 3 && db <= 3
+    }
+
+    private fun buildFramePalette(argb: IntArray, vis: BooleanArray, hist: IntArray): IntArray {
+        hist.fill(0)
+        var distinct = 0
+        for (i in argb.indices) {
+            if (!vis[i]) continue
+            val c = argb[i]
+            val key = (((c ushr 19) and 31) shl 11) or
+                (((c ushr 10) and 63) shl 5) or
+                ((c ushr 3) and 31)
+            if (hist[key] == 0) distinct++
+            hist[key]++
         }
 
-        var distinct = 0
-        for (count in hist) if (count > 0) distinct++
         val palette = IntArray(MAX_COLORS)
         if (distinct == 0) {
             palette[0] = 0xFFFFFF
@@ -225,7 +367,7 @@ object AnimatedGif {
         }
 
         if (distinct <= MAX_COLORS) {
-            for (i in 0 until distinct) palette[i] = keyToRgb8(keys[i])
+            for (i in 0 until distinct) palette[i] = key565ToRgb8(keys[i])
             return palette
         }
 
@@ -256,98 +398,12 @@ object AnimatedGif {
         return palette
     }
 
-    private fun tightVisibleBounds(argb: IntArray, width: Int, height: Int): FrameRect {
-        var minX = width
-        var minY = height
-        var maxX = -1
-        var maxY = -1
-        for (y in 0 until height) {
-            val row = y * width
-            for (x in 0 until width) {
-                if ((argb[row + x] ushr 24) >= ALPHA_CUTOFF) {
-                    if (x < minX) minX = x
-                    if (x > maxX) maxX = x
-                    if (y < minY) minY = y
-                    if (y > maxY) maxY = y
-                }
-            }
-        }
-        if (maxX < 0) return FrameRect(0, 0, 1, 1)
-        return FrameRect(minX, minY, maxX - minX + 1, maxY - minY + 1)
-    }
-
-    private fun quantizeRectWithLut(
-        argb: IntArray,
-        stride: Int,
-        rect: FrameRect,
-        lut: IntArray,
-        pr: IntArray,
-        pg: IntArray,
-        pb: IntArray,
-        out: ByteArray,
-    ) {
-        var dst = 0
-        for (y in rect.y until rect.y + rect.height) {
-            val row = y * stride
-            val bRow = (y and 1) shl 1
-            for (x in rect.x until rect.x + rect.width) {
-                val c = argb[row + x]
-                val a = c ushr 24
-                if (a < ALPHA_CUTOFF) {
-                    out[dst++] = TRANSPARENT_INDEX.toByte()
-                    continue
-                }
-                val m = mattePixel(c, a)
-                val d = BAYER_2X2[bRow or (x and 1)]
-                val r = (((m ushr 16) and 0xFF) + d).coerceIn(0, 255)
-                val g = (((m ushr 8) and 0xFF) + d).coerceIn(0, 255)
-                val b = ((m and 0xFF) + d).coerceIn(0, 255)
-                val r5 = r ushr 3
-                val g5 = g ushr 3
-                val b5 = b ushr 3
-                val key = (r5 shl 10) or (g5 shl 5) or b5
-                var idx = lut[key]
-                if (idx < 0) {
-                    val rr = (r5 shl 3) or (r5 ushr 2)
-                    val gg = (g5 shl 3) or (g5 ushr 2)
-                    val bb = (b5 shl 3) or (b5 ushr 2)
-                    var best = 0
-                    var bestDist = Int.MAX_VALUE
-                    for (p in 0 until MAX_COLORS) {
-                        val dr = rr - pr[p]
-                        val dg = gg - pg[p]
-                        val db = bb - pb[p]
-                        val dist = dr * dr * 2 + dg * dg * 4 + db * db
-                        if (dist < bestDist) {
-                            bestDist = dist
-                            best = p
-                        }
-                    }
-                    lut[key] = best
-                    idx = best
-                }
-                out[dst++] = idx.toByte()
-            }
-        }
-    }
-
-    // Softly premultiplies semi-transparent pixels over a neutral dark matte so 1-bit GIF
-    // transparency never leaves bright neon glow crusts around soft edges.
-    private fun mattePixel(c: Int, a: Int): Int {
-        if (a >= 250) return c
-        val inv = 255 - a
-        val r = (((c ushr 16) and 0xFF) * a + 24 * inv) / 255
-        val g = (((c ushr 8) and 0xFF) * a + 26 * inv) / 255
-        val b = ((c and 0xFF) * a + 38 * inv) / 255
-        return (r shl 16) or (g shl 8) or b
-    }
-
-    private fun keyToRgb8(key: Int): Int {
-        val r5 = (key ushr 10) and 31
-        val g5 = (key ushr 5) and 31
+    private fun key565ToRgb8(key: Int): Int {
+        val r5 = (key ushr 11) and 31
+        val g6 = (key ushr 5) and 63
         val b5 = key and 31
         val r = (r5 shl 3) or (r5 ushr 2)
-        val g = (g5 shl 3) or (g5 ushr 2)
+        val g = (g6 shl 2) or (g6 ushr 4)
         val b = (b5 shl 3) or (b5 ushr 2)
         return (r shl 16) or (g shl 8) or b
     }
@@ -365,13 +421,13 @@ object AnimatedGif {
 
         init {
             var rMin = 31; var rMax = 0
-            var gMin = 31; var gMax = 0
+            var gMin = 63; var gMax = 0
             var bMin = 31; var bMax = 0
             var total = 0L
             for (i in start until end) {
                 val k = keys[i]
-                val r = (k ushr 10) and 31
-                val g = (k ushr 5) and 31
+                val r = (k ushr 11) and 31
+                val g = (k ushr 5) and 63
                 val b = k and 31
                 if (r < rMin) rMin = r
                 if (r > rMax) rMax = r
@@ -382,9 +438,9 @@ object AnimatedGif {
                 total += hist[k]
             }
             weight = total
-            val rSpan = (rMax - rMin) * 2
+            val rSpan = (rMax - rMin) * 4
             val gSpan = (gMax - gMin) * 3
-            val bSpan = bMax - bMin
+            val bSpan = (bMax - bMin) * 2
             splitChannel = when {
                 gSpan >= rSpan && gSpan >= bSpan -> 1
                 rSpan >= bSpan -> 0
@@ -394,13 +450,15 @@ object AnimatedGif {
         }
 
         fun split(): Pair<ColorBox, ColorBox> {
-            val shift = when (splitChannel) {
-                0 -> 10
-                1 -> 5
-                else -> 0
+            val shift: Int
+            val mask: Int
+            when (splitChannel) {
+                0 -> { shift = 11; mask = 31 }
+                1 -> { shift = 5; mask = 63 }
+                else -> { shift = 0; mask = 31 }
             }
             val slice = keys.copyOfRange(start, end)
-            val boxed = slice.sortedBy { (it ushr shift) and 31 }
+            val boxed = slice.sortedBy { (it ushr shift) and mask }
             for (i in boxed.indices) keys[start + i] = boxed[i]
 
             val half = weight / 2L
@@ -422,7 +480,7 @@ object AnimatedGif {
             for (i in start until end) {
                 val k = keys[i]
                 val w = hist[k].toLong()
-                val rgb = keyToRgb8(k)
+                val rgb = key565ToRgb8(k)
                 rSum += ((rgb ushr 16) and 0xFF) * w
                 gSum += ((rgb ushr 8) and 0xFF) * w
                 bSum += (rgb and 0xFF) * w
