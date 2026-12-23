@@ -212,7 +212,7 @@ private fun srcOver(src: Int, dst: Int): Int {
     return (outA shl 24) or (r shl 16) or (g shl 8) or b
 }
 
-private fun squaredEuclideanDistanceTransform(canvas: IntArray, width: Int, height: Int): IntArray {
+internal fun squaredEuclideanDistanceTransform(canvas: IntArray, width: Int, height: Int): IntArray {
     val n = width * height
     val rowDistSq = IntArray(n)
     val maxRowDist = width + height

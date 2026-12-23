@@ -9,6 +9,16 @@
     <string name="editor_try_again">Try again</string>
     <string name="look_use_original">Use original</string>
     <string name="editor_finding">Finding the subject…</string>
+    <string name="editor_saving">Saving sticker…</string>
+    <string name="editor_fx_label">Effect</string>
+    <string name="fx_normal">Normal</string>
+    <string name="fx_hellfire">Hellfire</string>
+    <string name="fx_love_crush">Love</string>
+    <string name="fx_kirakira">Sparkle</string>
+    <string name="fx_polychrome">Polychrome</string>
+    <string name="fx_glitch">Glitch</string>
+    <string name="fx_acid_melt">Acid Melt</string>
+    <string name="fx_intensifies">Shake</string>
     <string name="editor_rotate_left">Rotate left</string>
     <string name="editor_rotate_right">Rotate right</string>
     <string name="editor_flip">Flip</string>

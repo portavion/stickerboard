@@ -13,6 +13,18 @@ bash scripts/check-no-compose-effect.sh
 
 Sideload a debug build with `./gradlew installDebug` (or wireless adb). Debug and release use different keys — do not install debug over a release phone install, or the other way around. Android will refuse, and uninstalling to force it deletes every sticker.
 
+### Side-by-side dev build (keeps your phone's release beta untouched)
+
+To test changes on a phone that already has the release beta without touching its stickers, install the side-by-side `stickerboard dev` (`com.portavion.stickerboard.dev`) build pre-seeded with the 12 bundled demo stickers:
+
+```sh
+bash scripts/install-dev.sh                         # installs & seeds 12 demo stickers
+bash scripts/install-dev.sh --reset                 # wipes dev stickers & re-seeds
+bash scripts/install-dev.sh ~/Downloads/backup.zip  # seeds from a stickerboard backup zip
+```
+
+Pass `ANDROID_SERIAL=<host:port>` if more than one device is connected. Enable **stickerboard dev** in Android keyboard settings to test it side-by-side, and uninstall `com.portavion.stickerboard.dev` whenever you are done.
+
 ## Release
 
 Stickers live in the app’s private data. They survive an update only if the APK is signed with the **same** key as the copy already on the phone.

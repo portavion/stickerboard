@@ -24,17 +24,69 @@ internal const val MAX_FIT_WEBP_BYTES = 150_000
 // only signal that it expects a 512x512 square sticker payload.
 private val MESSENGER_PACKAGES = setOf("com.facebook.orca", "com.facebook.mlite")
 
+// Signal accepts image/webp via commitContent but flattens it to a static image, whereas image/gif
+// plays animated stickers inline.
+private val SIGNAL_PACKAGES = setOf("org.thoughtcrime.securesms", "org.thoughtcrime.securesms.staging")
+
 /** Outbound image representation derived from a sticker's stored file. */
 enum class DeliveryVariant(val tag: String, val ext: String) {
     Original("orig", ""),
     WhatsAppWebp("wa512", "wasticker"),
     SquareWebp512("sq512", "webp"),
     FitWebp512("fit512", "webp"),
+    AnimatedGif("anim", "gif"),
     Png("png", "png"),
 }
 
 /** A candidate representation and MIME type to commit to an editor. */
 data class DeliveryPlan(val variant: DeliveryVariant, val mime: String)
+
+/** Outbound representation produced when baking a send-time [StickerFx]. */
+enum class FxDeliveryKind(val tag: String, val ext: String, val sizePx: Int) {
+    WhatsAppAnimatedWebp("wa512", "wasticker", STICKER_SIZE_PX),
+    AnimatedWebp("anim512", "webp", STICKER_SIZE_PX),
+    AnimatedGif("anim288", "gif", 288),
+    StaticPng("static512", "png", STICKER_SIZE_PX),
+}
+
+/** A candidate FX representation and MIME type to commit to an editor. */
+data class FxDeliveryPlan(val kind: FxDeliveryKind, val mime: String)
+
+/**
+ * Chooses ordered delivery candidates for a send-time [StickerFx] given the target editor's
+ * [acceptedMimeTypes] and [targetPackage]. Routes WhatsApp to animated `.wasticker`, Signal and
+ * GIF-only apps to animated GIF89a (so animations play inline), and WebP-capable apps to animated
+ * WebP.
+ */
+fun negotiateFxDelivery(
+    acceptedMimeTypes: Array<out String>,
+    targetPackage: String? = null,
+): List<FxDeliveryPlan> {
+    val accepted = acceptedMimeTypes.map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+    if (accepted.isEmpty()) return emptyList()
+
+    val hasWildcard = accepted.any { it == "image/*" || it == "*/*" }
+    fun hasExact(mime: String) = accepted.any { it == mime }
+    fun accepts(mime: String) = hasExact(mime) || hasWildcard
+
+    return buildList {
+        if (hasExact(MIME_WASTICKER)) {
+            add(FxDeliveryPlan(FxDeliveryKind.WhatsAppAnimatedWebp, MIME_WASTICKER))
+        }
+        if (targetPackage in SIGNAL_PACKAGES && accepts(MIME_GIF)) {
+            add(FxDeliveryPlan(FxDeliveryKind.AnimatedGif, MIME_GIF))
+        }
+        if (accepts(MIME_WEBP)) {
+            add(FxDeliveryPlan(FxDeliveryKind.AnimatedWebp, MIME_WEBP))
+        }
+        if (targetPackage !in SIGNAL_PACKAGES && accepts(MIME_GIF)) {
+            add(FxDeliveryPlan(FxDeliveryKind.AnimatedGif, MIME_GIF))
+        }
+        if (hasExact(MIME_PNG) || (isEmpty() && accepts(MIME_PNG))) {
+            add(FxDeliveryPlan(FxDeliveryKind.StaticPng, MIME_PNG))
+        }
+    }
+}
 
 /** Returns true when [header] begins with an extended WebP (`VP8X`) header with the animation bit set. */
 fun isAnimatedWebp(header: ByteArray, length: Int = header.size): Boolean {
@@ -96,8 +148,18 @@ fun negotiateDelivery(
 
     if (sourceFormat == ImageFormat.WEBP && isAnimatedWebp) {
         return buildList {
-            if (hasExact(MIME_WASTICKER)) add(DeliveryPlan(DeliveryVariant.WhatsAppWebp, MIME_WASTICKER))
-            if (accepts(MIME_WEBP)) add(DeliveryPlan(DeliveryVariant.Original, MIME_WEBP))
+            if (hasExact(MIME_WASTICKER)) {
+                add(DeliveryPlan(DeliveryVariant.WhatsAppWebp, MIME_WASTICKER))
+            }
+            if (targetPackage in SIGNAL_PACKAGES && accepts(MIME_GIF)) {
+                add(DeliveryPlan(DeliveryVariant.AnimatedGif, MIME_GIF))
+            }
+            if (accepts(MIME_WEBP)) {
+                add(DeliveryPlan(DeliveryVariant.Original, MIME_WEBP))
+            }
+            if (isEmpty() && accepts(MIME_GIF)) {
+                add(DeliveryPlan(DeliveryVariant.AnimatedGif, MIME_GIF))
+            }
         }
     }
 
@@ -150,7 +212,7 @@ internal fun renderForVariant(source: Bitmap, variant: DeliveryVariant): Bitmap 
                 }
             }
         }
-        DeliveryVariant.Png, DeliveryVariant.Original -> source
+        DeliveryVariant.Png, DeliveryVariant.Original, DeliveryVariant.AnimatedGif -> source
     }
 }
 

@@ -9,4 +9,16 @@
     <string name="kb_no_favourites_body">Long-press a sticker in the app and tap the star.</string>
     <string name="kb_no_recents_body">Stickers you send show up here.</string>
     <string name="kb_open_app">Open stickerboard</string>
+    <string name="kb_fx">FX</string>
+    <string name="kb_fx_description">Sticker effects</string>
+    <string name="kb_fx_armed">%1$s %2$s armed — tap a sticker</string>
+    <string name="kb_fx_clear">Clear effect</string>
+    <string name="kb_fx_sheet_title">Send with FX</string>
+    <string name="kb_fx_back">Back</string>
+    <string name="kb_fx_copy">Copy</string>
+    <string name="kb_fx_send">Send</string>
+    <string name="kb_fx_send_with">Send %1$s</string>
+    <string name="kb_fx_baking">Baking…</string>
+    <string name="kb_fx_anim_meta">Animated sticker</string>
+    <string name="kb_fx_static_meta">Original sticker</string>
 </resources>

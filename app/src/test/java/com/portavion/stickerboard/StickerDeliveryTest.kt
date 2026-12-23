@@ -140,13 +140,35 @@ class StickerDeliveryTest {
         )
         assertEquals(listOf(DeliveryPlan(DeliveryVariant.Original, MIME_WEBP)), tg)
 
+        val signal = negotiateDelivery(
+            sourceFormat = ImageFormat.WEBP,
+            isAnimatedWebp = true,
+            acceptedMimeTypes = arrayOf("image/gif", "image/png", "image/webp"),
+            targetPackage = "org.thoughtcrime.securesms",
+        )
+        assertEquals(
+            listOf(
+                DeliveryPlan(DeliveryVariant.AnimatedGif, MIME_GIF),
+                DeliveryPlan(DeliveryVariant.Original, MIME_WEBP),
+            ),
+            signal,
+        )
+
         val ig = negotiateDelivery(
             sourceFormat = ImageFormat.WEBP,
             isAnimatedWebp = true,
             acceptedMimeTypes = arrayOf("image/png", "image/gif"),
             targetPackage = "com.instagram.android",
         )
-        assertTrue(ig.isEmpty())
+        assertEquals(listOf(DeliveryPlan(DeliveryVariant.AnimatedGif, MIME_GIF)), ig)
+
+        val pngOnly = negotiateDelivery(
+            sourceFormat = ImageFormat.WEBP,
+            isAnimatedWebp = true,
+            acceptedMimeTypes = arrayOf("image/png"),
+            targetPackage = "com.example.static",
+        )
+        assertTrue(pngOnly.isEmpty())
     }
 
     @Test

@@ -34,6 +34,7 @@ android {
         versionCode = 4
         versionName = "1.0.0-beta.3"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        manifestPlaceholders["appLabel"] = "@string/app_name"
     }
 
     signingConfigs {
@@ -49,7 +50,12 @@ android {
 
     buildTypes {
         debug {
-            if (project.hasProperty("bench")) applicationIdSuffix = ".bench"
+            if (project.hasProperty("bench")) {
+                applicationIdSuffix = ".bench"
+            } else if (project.hasProperty("dev")) {
+                applicationIdSuffix = ".dev"
+                manifestPlaceholders["appLabel"] = "stickerboard dev"
+            }
         }
         release {
             isMinifyEnabled = true

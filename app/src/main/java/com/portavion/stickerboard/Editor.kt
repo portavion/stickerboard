@@ -10,6 +10,10 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -124,12 +128,18 @@ sealed interface SaveAction {
 
 /**
  * What saving [chosen] takes, given whether the sticker already has a saved look. With [photoEdited]
- * even [Style.Original] is written, because it holds the edited photo and not the original file.
+ * or an animated [fx], even [Style.Original] is written because the output differs from the
+ * original file.
  */
-fun resolveSaveAction(hasSavedLook: Boolean, chosen: Style, photoEdited: Boolean): SaveAction {
+fun resolveSaveAction(
+    hasSavedLook: Boolean,
+    chosen: Style,
+    photoEdited: Boolean,
+    fx: StickerFx = StickerFx.None,
+): SaveAction {
     val sending = if (hasSavedLook) Style.Saved else Style.Original
     return when {
-        photoEdited -> SaveAction.Write(chosen)
+        photoEdited || fx != StickerFx.None -> SaveAction.Write(chosen)
         chosen == sending -> SaveAction.None
         chosen == Style.Original -> SaveAction.ClearLook
         else -> SaveAction.Write(chosen)
@@ -158,6 +168,7 @@ sealed interface EditorStep {
         val cutout: CutoutState,
         val previews: Map<Style, Bitmap>,
         val chosen: Style? = null,
+        val fx: StickerFx = StickerFx.None,
         val saving: Boolean = false,
     ) : EditorStep {
         /** The style on the stage: the pick, else the saved look, else White border once it is ready. */
@@ -194,7 +205,12 @@ sealed interface Editor {
             get() = when (step) {
                 is EditorStep.Adjust -> SaveAction.None
                 is EditorStep.StyleStage ->
-                    resolveSaveAction(sticker.look != null, step.activeStyle, photoEdited = !step.appliedEdit.isIdentity)
+                    resolveSaveAction(
+                        sticker.look != null,
+                        step.activeStyle,
+                        photoEdited = !step.appliedEdit.isIdentity,
+                        fx = step.fx,
+                    )
             }
 
         val saving: Boolean get() = step is EditorStep.StyleStage && step.saving
@@ -266,6 +282,9 @@ class EditorSession private constructor(
     /** Puts [style] on the stage. */
     fun pick(style: Style) = updateStyles { if (it.saving) it else it.copy(chosen = style) }
 
+    /** Applies [fx] to the live preview and save output. */
+    fun pickFx(fx: StickerFx) = updateStyles { if (it.saving) it else it.copy(fx = fx) }
+
     /** Runs segmentation again after a failure, keeping the picked style. */
     fun retry() {
         val styles = (state as? Editor.Ready)?.step as? EditorStep.StyleStage ?: return
@@ -293,7 +312,53 @@ class EditorSession private constructor(
                 }
                 is SaveAction.Write -> {
                     val pixels = styles.previews.getValue(action.style)
-                    withContext(Dispatchers.IO) { store.saveLook(sticker, pixels) } != null
+                    if (styles.fx == StickerFx.None) {
+                        withContext(Dispatchers.IO) { store.saveLook(sticker, pixels) } != null
+                    } else {
+                        val baked = withContext(Dispatchers.Default) {
+                            val baker = FxBaker()
+                            try {
+                                val frames = baker.bakeFrames(pixels, styles.fx, size = STICKER_SIZE_PX)
+                                    ?: return@withContext null
+                                val webp = try {
+                                    encodeAnimatedWebpWithin(
+                                        frames = frames,
+                                        canvasWidth = STICKER_SIZE_PX,
+                                        canvasHeight = STICKER_SIZE_PX,
+                                        frameDurationMs = styles.fx.frameDurationMs,
+                                        maxBytes = MAX_ANIMATED_WEBP_BYTES,
+                                    )
+                                } finally {
+                                    frames.forEach { it.recycle() }
+                                } ?: return@withContext null
+                                val gifDim = FxDeliveryKind.AnimatedGif.sizePx
+                                val gifFrames = baker.bakeArgbFrames(
+                                    source = pixels,
+                                    fx = styles.fx,
+                                    size = gifDim,
+                                    frameCount = styles.fx.gifFrameCount,
+                                )
+                                val gif = gifFrames?.let {
+                                    AnimatedGif.encodeArgbFrames(
+                                        frames = it,
+                                        width = gifDim,
+                                        height = gifDim,
+                                        frameDurationMs = styles.fx.gifFrameDurationMs,
+                                    )
+                                }
+                                webp to gif
+                            } finally {
+                                baker.release()
+                            }
+                        }
+                        if (baked == null) {
+                            false
+                        } else {
+                            withContext(Dispatchers.IO) {
+                                store.saveAnimatedLook(sticker, baked.first, baked.second)
+                            } != null
+                        }
+                    }
                 }
             }
             if (saved) {
@@ -412,6 +477,7 @@ fun EditorRoute(session: EditorSession, store: StickerStore, onDone: () -> Unit)
                 step,
                 sending = state.sending,
                 onPick = session::pick,
+                onPickFx = session::pickFx,
                 onRetry = session::retry,
                 onEditPhoto = session::backToAdjust,
                 onUseOriginal = {
@@ -537,11 +603,13 @@ private fun ColumnScope.StyleStage(
     step: EditorStep.StyleStage,
     sending: Style,
     onPick: (Style) -> Unit,
+    onPickFx: (StickerFx) -> Unit,
     onRetry: () -> Unit,
     onEditPhoto: () -> Unit,
     onUseOriginal: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
+    val activeBitmap = step.previews.getValue(step.activeStyle)
     Box(
         modifier = Modifier
             .weight(1f)
@@ -551,12 +619,58 @@ private fun ColumnScope.StyleStage(
             .drawBehind { drawCheckerboard(colors.surfaceContainerLowest, colors.surfaceContainer) },
         contentAlignment = Alignment.Center,
     ) {
-        Image(
-            bitmap = step.previews.getValue(step.activeStyle).asImageBitmap(),
-            contentDescription = null,
-            modifier = Modifier.fillMaxSize().padding(28.dp),
-            contentScale = ContentScale.Fit,
-        )
+        if (step.fx == StickerFx.None) {
+            Image(
+                bitmap = activeBitmap.asImageBitmap(),
+                contentDescription = null,
+                modifier = Modifier.fillMaxSize().padding(28.dp),
+                contentScale = ContentScale.Fit,
+            )
+        } else {
+            val previewBg = colorResource(R.color.sb_crop_stage).toArgb()
+            AndroidView(
+                factory = { ctx ->
+                    FxPreviewView(ctx, previewBg).apply {
+                        setSticker(activeBitmap)
+                        setFx(step.fx)
+                    }
+                },
+                update = { view ->
+                    view.setSticker(activeBitmap)
+                    view.setFx(step.fx)
+                },
+                onRelease = { it.stopPreview() },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(18.dp)
+                    .aspectRatio(1f)
+                    .clip(RoundedCornerShape(18.dp)),
+            )
+        }
+        if (step.saving) {
+            Surface(
+                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 14.dp),
+                shape = CircleShape,
+                color = colors.surfaceContainerLowest,
+                shadowElevation = 6.dp,
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.5.dp,
+                        trackColor = colors.primaryContainer,
+                    )
+                    Text(
+                        stringResource(R.string.editor_saving),
+                        style = MaterialTheme.typography.labelLarge,
+                    )
+                }
+            }
+        }
         if (step.cutout is CutoutState.Running) {
             // Dim the photo and sweep a soft band of light over it while the cutout runs.
             val sweep by rememberInfiniteTransition(label = "scan").animateFloat(
@@ -607,26 +721,36 @@ private fun ColumnScope.StyleStage(
 
     when (val cutout = step.cutout) {
         is CutoutState.Running -> PlaceholderTiles()
-        is CutoutState.Done -> Row(
-            Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 16.dp).selectableGroup(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        is CutoutState.Done -> Column(
+            Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            step.previews.forEach { (style, bitmap) ->
-                StyleTile(
-                    label = when (style) {
-                        Style.Original -> R.string.style_original
-                        Style.Saved -> R.string.style_saved
-                        is Style.Styled -> when (style.look) {
-                            Look.Cutout -> R.string.look_cutout
-                            Look.DieCut -> R.string.look_white_border
-                        }
-                    },
-                    image = bitmap,
-                    crop = style == Style.Original,
-                    selected = style == step.activeStyle,
-                    sending = style == sending && step.appliedEdit.isIdentity,
-                    onClick = { onPick(style) },
-                )
+            FxPickerRow(
+                selected = step.fx,
+                enabled = !step.saving,
+                onPick = onPickFx,
+            )
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp).selectableGroup(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                step.previews.forEach { (style, bitmap) ->
+                    StyleTile(
+                        label = when (style) {
+                            Style.Original -> R.string.style_original
+                            Style.Saved -> R.string.style_saved
+                            is Style.Styled -> when (style.look) {
+                                Look.Cutout -> R.string.look_cutout
+                                Look.DieCut -> R.string.look_white_border
+                            }
+                        },
+                        image = bitmap,
+                        crop = style == Style.Original,
+                        selected = style == step.activeStyle,
+                        sending = style == sending && step.appliedEdit.isIdentity && step.fx == StickerFx.None,
+                        onClick = { onPick(style) },
+                    )
+                }
             }
         }
         is CutoutState.Failed -> {
@@ -653,6 +777,35 @@ private fun ColumnScope.StyleStage(
                     Button(onClick = onEditPhoto, enabled = !step.saving) { Text(stringResource(R.string.editor_edit_photo)) }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun FxPickerRow(
+    selected: StickerFx,
+    enabled: Boolean,
+    onPick: (StickerFx) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        StickerFx.entries.forEach { fx ->
+            val label = stringResource(fx.labelRes)
+            FilterChip(
+                selected = fx == selected,
+                onClick = { onPick(fx) },
+                enabled = enabled,
+                shape = CircleShape,
+                label = {
+                    Text(if (fx.badge.isEmpty()) label else "${fx.badge} $label")
+                },
+            )
         }
     }
 }
