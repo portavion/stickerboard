@@ -673,7 +673,7 @@ class StickerImeService : InputMethodService() {
         val plans = negotiateFxDelivery(accepted, targetPackage = editorInfo?.packageName)
         Log.d(
             TAG,
-            "sendFx fx=${fx.id} pkg=${editorInfo?.packageName} plans=${plans.joinToString { "${it.kind}:${it.mime}" }}"
+            "sendFx fx=${fx.id} pkg=${editorInfo?.packageName} accepted=${accepted.joinToString()} plans=${plans.joinToString { "${it.kind}:${it.mime}" }}"
         )
         if (plans.isEmpty() || ic == null || editorInfo == null) {
             copyWithFxAndFinish(sticker, fx, cellView, inputGeneration)

@@ -64,6 +64,7 @@ class StickerDeliveryDeviceTest {
             val sqFile = store.prepareDelivery(imported, DeliveryVariant.SquareWebp512)!!
             assertTrue("expected <= 100 KB, got ${sqFile.length()}", sqFile.length() <= MAX_SQUARE_WEBP_BYTES)
             assertEquals("webp", sqFile.extension)
+            assertTrue("Messenger requires VP8X with alpha (not bare VP8L)", isStaticExtendedAlphaWebp(sqFile.readBytes()))
             val sqUri = store.contentUri(context, sqFile)
             assertTrue(sqUri.toString().contains("sticker"))
             assertEquals(MIME_WEBP, context.contentResolver.getType(sqUri))

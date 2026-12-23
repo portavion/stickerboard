@@ -154,6 +154,20 @@ class StickerDeliveryTest {
             signal,
         )
 
+        for (pkg in listOf("com.facebook.orca", "com.facebook.mlite")) {
+            val messenger = negotiateDelivery(
+                sourceFormat = ImageFormat.WEBP,
+                isAnimatedWebp = true,
+                acceptedMimeTypes = arrayOf("image/png", "image/gif", "image/jpeg", "image/webp"),
+                targetPackage = pkg,
+            )
+            assertEquals(
+                pkg,
+                listOf(DeliveryPlan(DeliveryVariant.AnimatedGif, MIME_GIF)),
+                messenger,
+            )
+        }
+
         val ig = negotiateDelivery(
             sourceFormat = ImageFormat.WEBP,
             isAnimatedWebp = true,
@@ -176,6 +190,9 @@ class StickerDeliveryTest {
         assertTrue(isAnimatedWebp(vp8xHeader(flags = 0x12)))
         assertFalse(isAnimatedWebp(vp8xHeader(flags = 0x10)))
         assertFalse(isAnimatedWebp(byteArrayOf(0x52, 0x49, 0x46, 0x46)))
+        assertTrue(isStaticExtendedAlphaWebp(vp8xHeader(flags = 0x10)))
+        assertFalse(isStaticExtendedAlphaWebp(vp8xHeader(flags = 0x12)))
+        assertFalse(isStaticExtendedAlphaWebp(vp8xHeader(flags = 0x00)))
     }
 
     @Test

@@ -21,18 +21,20 @@ internal const val MAX_SQUARE_WEBP_BYTES = 100_000
 internal const val MAX_FIT_WEBP_BYTES = 150_000
 
 // Messenger advertises plain image/webp rather than a vendor sticker MIME, so package name is the
-// only signal that it expects a 512x512 square sticker payload.
+// only signal that it expects a 512x512 square sticker payload for static stickers.
 private val MESSENGER_PACKAGES = setOf("com.facebook.orca", "com.facebook.mlite")
 
-// Signal accepts image/webp via commitContent but flattens it to a static image, whereas image/gif
-// plays animated stickers inline.
+// Signal and Messenger advertise image/webp via commitContent, but flatten animated WebP to a
+// static white-background photo (or oversized attachment), whereas image/gif animates inline with
+// transparency.
 private val SIGNAL_PACKAGES = setOf("org.thoughtcrime.securesms", "org.thoughtcrime.securesms.staging")
+private val ANIMATED_GIF_PREFERRED_PACKAGES = SIGNAL_PACKAGES + MESSENGER_PACKAGES
 
 /** Outbound image representation derived from a sticker's stored file. */
 enum class DeliveryVariant(val tag: String, val ext: String) {
     Original("orig", ""),
     WhatsAppWebp("wa512", "wasticker"),
-    SquareWebp512("sq512", "webp"),
+    SquareWebp512("sq512a", "webp"),
     FitWebp512("fit512", "webp"),
     AnimatedGif("anim", "gif"),
     Png("png", "png"),
@@ -54,9 +56,9 @@ data class FxDeliveryPlan(val kind: FxDeliveryKind, val mime: String)
 
 /**
  * Chooses ordered delivery candidates for a send-time [StickerFx] given the target editor's
- * [acceptedMimeTypes] and [targetPackage]. Routes WhatsApp to animated `.wasticker`, Signal and
- * GIF-only apps to animated GIF89a (so animations play inline), and WebP-capable apps to animated
- * WebP.
+ * [acceptedMimeTypes] and [targetPackage]. Routes WhatsApp to animated `.wasticker`, Signal,
+ * Messenger, and GIF-only apps to animated GIF89a (so animations play inline with transparency),
+ * and WebP-capable apps to animated WebP.
  */
 fun negotiateFxDelivery(
     acceptedMimeTypes: Array<out String>,
@@ -69,17 +71,19 @@ fun negotiateFxDelivery(
     fun hasExact(mime: String) = accepted.any { it == mime }
     fun accepts(mime: String) = hasExact(mime) || hasWildcard
 
+    val isMessenger = targetPackage in MESSENGER_PACKAGES
+    val preferGif = targetPackage in ANIMATED_GIF_PREFERRED_PACKAGES
     return buildList {
         if (hasExact(MIME_WASTICKER)) {
             add(FxDeliveryPlan(FxDeliveryKind.WhatsAppAnimatedWebp, MIME_WASTICKER))
         }
-        if (targetPackage in SIGNAL_PACKAGES && accepts(MIME_GIF)) {
+        if (preferGif && accepts(MIME_GIF)) {
             add(FxDeliveryPlan(FxDeliveryKind.AnimatedGif, MIME_GIF))
         }
-        if (accepts(MIME_WEBP)) {
+        if (!isMessenger && accepts(MIME_WEBP)) {
             add(FxDeliveryPlan(FxDeliveryKind.AnimatedWebp, MIME_WEBP))
         }
-        if (targetPackage !in SIGNAL_PACKAGES && accepts(MIME_GIF)) {
+        if (!preferGif && accepts(MIME_GIF)) {
             add(FxDeliveryPlan(FxDeliveryKind.AnimatedGif, MIME_GIF))
         }
         if (hasExact(MIME_PNG) || (isEmpty() && accepts(MIME_PNG))) {
@@ -88,8 +92,8 @@ fun negotiateFxDelivery(
     }
 }
 
-/** Returns true when [header] begins with an extended WebP (`VP8X`) header with the animation bit set. */
-fun isAnimatedWebp(header: ByteArray, length: Int = header.size): Boolean {
+/** Returns true when [header] begins with a `VP8X` extended WebP chunk matching [requiredMask] and excluding [forbiddenMask]. */
+private fun hasVp8xFlags(header: ByteArray, length: Int, requiredMask: Int, forbiddenMask: Int = 0): Boolean {
     if (length < 21) return false
     val isWebp = header[0] == 'R'.code.toByte() &&
         header[1] == 'I'.code.toByte() &&
@@ -103,8 +107,17 @@ fun isAnimatedWebp(header: ByteArray, length: Int = header.size): Boolean {
         header[13] == 'P'.code.toByte() &&
         header[14] == '8'.code.toByte() &&
         header[15] == 'X'.code.toByte()
-    return isWebp && isVp8x && (header[20].toInt() and 0x02) != 0
+    val flags = header[20].toInt() and 0xFF
+    return isWebp && isVp8x && (flags and requiredMask) == requiredMask && (flags and forbiddenMask) == 0
 }
+
+/** Returns true when [header] begins with an extended WebP (`VP8X`) header with the animation bit set. */
+fun isAnimatedWebp(header: ByteArray, length: Int = header.size): Boolean =
+    hasVp8xFlags(header, length, requiredMask = 0x02)
+
+/** Returns true when [header] begins with a static extended WebP (`VP8X`) header with the alpha bit set. */
+fun isStaticExtendedAlphaWebp(header: ByteArray, length: Int = header.size): Boolean =
+    hasVp8xFlags(header, length, requiredMask = 0x10, forbiddenMask = 0x02)
 
 /** Reads the header of [file] and reports whether it is an animated WebP. */
 fun isAnimatedWebp(file: File): Boolean {
@@ -147,14 +160,15 @@ fun negotiateDelivery(
     }
 
     if (sourceFormat == ImageFormat.WEBP && isAnimatedWebp) {
+        val isMessenger = targetPackage in MESSENGER_PACKAGES
         return buildList {
             if (hasExact(MIME_WASTICKER)) {
                 add(DeliveryPlan(DeliveryVariant.WhatsAppWebp, MIME_WASTICKER))
             }
-            if (targetPackage in SIGNAL_PACKAGES && accepts(MIME_GIF)) {
+            if (targetPackage in ANIMATED_GIF_PREFERRED_PACKAGES && accepts(MIME_GIF)) {
                 add(DeliveryPlan(DeliveryVariant.AnimatedGif, MIME_GIF))
             }
-            if (accepts(MIME_WEBP)) {
+            if (!isMessenger && accepts(MIME_WEBP)) {
                 add(DeliveryPlan(DeliveryVariant.Original, MIME_WEBP))
             }
             if (isEmpty() && accepts(MIME_GIF)) {
@@ -216,10 +230,19 @@ internal fun renderForVariant(source: Bitmap, variant: DeliveryVariant): Bitmap 
     }
 }
 
-internal fun compressWebpWithin(bitmap: Bitmap, maxBytes: Int): ByteArray? {
+internal fun compressWebpWithin(
+    bitmap: Bitmap,
+    maxBytes: Int,
+    allowLossless: Boolean = true,
+): ByteArray? {
     val out = ByteArrayOutputStream()
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-        if (bitmap.compress(Bitmap.CompressFormat.WEBP_LOSSLESS, 100, out) && out.size() <= maxBytes) {
+        // Messenger's Fresco format check rejects bare VP8L lossless WebP from its sticker converter
+        // and only accepts VP8X-with-alpha (produced by WEBP_LOSSY when transparent pixels exist).
+        if (allowLossless &&
+            bitmap.compress(Bitmap.CompressFormat.WEBP_LOSSLESS, 100, out) &&
+            out.size() <= maxBytes
+        ) {
             return out.toByteArray()
         }
         var last: ByteArray? = null
@@ -233,7 +256,8 @@ internal fun compressWebpWithin(bitmap: Bitmap, maxBytes: Int): ByteArray? {
         return last
     }
     var last: ByteArray? = null
-    for (quality in LEGACY_QUALITIES) {
+    val qualities = if (allowLossless) LEGACY_QUALITIES else LOSSY_QUALITIES
+    for (quality in qualities) {
         out.reset()
         @Suppress("DEPRECATION")
         if (!bitmap.compress(Bitmap.CompressFormat.WEBP, quality, out)) continue

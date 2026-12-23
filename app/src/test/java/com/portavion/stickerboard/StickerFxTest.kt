@@ -63,6 +63,21 @@ class StickerFxTest {
         )
         assertEquals(FxDeliveryPlan(FxDeliveryKind.AnimatedGif, MIME_GIF), signal.first())
 
+        for (pkg in listOf("com.facebook.orca", "com.facebook.mlite")) {
+            val messenger = negotiateFxDelivery(
+                acceptedMimeTypes = arrayOf("image/png", "image/gif", "image/jpeg", "image/webp"),
+                targetPackage = pkg,
+            )
+            assertEquals(
+                pkg,
+                listOf(
+                    FxDeliveryPlan(FxDeliveryKind.AnimatedGif, MIME_GIF),
+                    FxDeliveryPlan(FxDeliveryKind.StaticPng, MIME_PNG),
+                ),
+                messenger,
+            )
+        }
+
         val tg = negotiateFxDelivery(
             acceptedMimeTypes = arrayOf("image/*", "image/png", "image/webp"),
             targetPackage = "org.telegram.messenger",

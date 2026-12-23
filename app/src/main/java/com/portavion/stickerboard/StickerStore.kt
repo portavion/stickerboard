@@ -324,8 +324,12 @@ class StickerStore(private val root: File, private val scratch: File) {
         val rendered = renderForVariant(decoded, variant)
         return try {
             when (variant) {
-                DeliveryVariant.WhatsAppWebp, DeliveryVariant.SquareWebp512 -> {
+                DeliveryVariant.WhatsAppWebp -> {
                     val bytes = compressWebpWithin(rendered, MAX_SQUARE_WEBP_BYTES) ?: return null
+                    writeDelivery(dest) { it.write(bytes) }
+                }
+                DeliveryVariant.SquareWebp512 -> {
+                    val bytes = compressWebpWithin(rendered, MAX_SQUARE_WEBP_BYTES, allowLossless = false) ?: return null
                     writeDelivery(dest) { it.write(bytes) }
                 }
                 DeliveryVariant.FitWebp512 -> {
