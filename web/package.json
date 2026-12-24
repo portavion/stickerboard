@@ -10,15 +10,15 @@
   },
   "dependencies": {
     "@astrojs/solid-js": "^7.1.6",
-    "astro": "^6.4.8",
-    "motion": "^12.43.0",
+    "astro": "^7.5.3",
+    "motion": "^15.0.3",
     "solid-js": "^1.9.21"
   },
   "devDependencies": {
     "@astrojs/check": "^0.9.12",
     "@types/node": "^26.6.12",
     "prettier": "^3.10.3",
-    "typescript": "^5.9.3",
-    "wrangler": "^4.176.1"
+    "typescript": "^6.0.3",
+    "wrangler": "^4.177.0"
   }
 }
