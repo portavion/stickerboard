@@ -71,6 +71,33 @@ class StickerDeliveryDeviceTest {
             assertEquals(MIME_WEBP, context.contentResolver.getType(sqUri))
             assertArrayEquals(arrayOf(MIME_WEBP), context.contentResolver.getStreamTypes(sqUri, MIME_WEBP))
 
+            val gifFile = store.prepareDelivery(imported, DeliveryVariant.StaticGif)!!
+            assertEquals("gif", gifFile.extension)
+            val gifBytes = gifFile.readBytes()
+            assertEquals("GIF89a", String(gifBytes, 0, 6))
+            val gifW = (gifBytes[6].toInt() and 0xFF) or ((gifBytes[7].toInt() and 0xFF) shl 8)
+            val gifH = (gifBytes[8].toInt() and 0xFF) or ((gifBytes[9].toInt() and 0xFF) shl 8)
+            assertEquals(512, gifW)
+            assertEquals(512, gifH)
+            val gifBitmap = BitmapFactory.decodeByteArray(gifBytes, 0, gifBytes.size)!!
+            assertEquals(0, Color.alpha(gifBitmap.getPixel(4, 4)))
+            assertEquals(255, Color.alpha(gifBitmap.getPixel(256, 256)))
+            gifBitmap.recycle()
+
+            val dualUri = StickerFileProvider.registerAlternate(store.contentUri(context, gifFile), gifFile, sqFile)
+            assertEquals(MIME_GIF, context.contentResolver.getType(dualUri))
+            assertArrayEquals(arrayOf(MIME_GIF), context.contentResolver.getStreamTypes(dualUri, "image/*"))
+            val firstRead = context.contentResolver.openInputStream(dualUri)!!.use { it.readBytes() }
+            val secondRead = context.contentResolver.openInputStream(dualUri)!!.use { it.readBytes() }
+            val thirdRead = context.contentResolver.openInputStream(dualUri)!!.use { it.readBytes() }
+            assertArrayEquals(gifBytes, firstRead)
+            assertArrayEquals(sqFile.readBytes(), secondRead)
+            assertArrayEquals(sqFile.readBytes(), thirdRead)
+
+            val secondSendUri = StickerFileProvider.registerAlternate(store.contentUri(context, gifFile), gifFile, sqFile)
+            val nextSendFirstRead = context.contentResolver.openInputStream(secondSendUri)!!.use { it.readBytes() }
+            assertArrayEquals(gifBytes, nextSendFirstRead)
+
             val fitFile = store.prepareDelivery(imported, DeliveryVariant.FitWebp512)!!
             assertTrue("expected <= 150 KB, got ${fitFile.length()}", fitFile.length() <= MAX_FIT_WEBP_BYTES)
             val fitBitmap = BitmapFactory.decodeFile(fitFile.path)!!
@@ -83,6 +110,7 @@ class StickerDeliveryDeviceTest {
             store.delete(imported)
             assertFalse(waFile.exists())
             assertFalse(sqFile.exists())
+            assertFalse(gifFile.exists())
             assertFalse(fitFile.exists())
         } finally {
             store.delete(imported)

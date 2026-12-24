@@ -216,9 +216,9 @@ object AnimatedGif {
                 )
             }
 
-            // Graphic Control Extension: disposal=1 (leave) if next frame preserves canvas, else
-            // disposal=2 (restore to background); transparent flag=1.
-            val gceFlags = if (keepForNext[i]) 0x05 else 0x09
+            // Graphic Control Extension: disposal=1 (leave) if next frame preserves canvas or this
+            // frame is a 1x1 transparent no-op, else disposal=2 (restore to background); transparent flag=1.
+            val gceFlags = if (keepForNext[i] || maxX < 0) 0x05 else 0x09
             out.write(0x21)
             out.write(0xF9)
             out.write(4)

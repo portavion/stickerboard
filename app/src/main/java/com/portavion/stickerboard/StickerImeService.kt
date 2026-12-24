@@ -821,22 +821,29 @@ class StickerImeService : InputMethodService() {
             return
         }
         val plan = plans[index]
-        val cached = store.cachedDelivery(sticker, plan.variant)
-        if (cached != null) {
-            attemptCommit(sticker, plans, index, cached, gen, targetPackage)
+        val cachedPrimary = store.cachedDelivery(sticker, plan.variant)
+        val secondaryVariant = plan.secondaryVariant
+        val cachedSecondary = secondaryVariant?.let { store.cachedDelivery(sticker, it) }
+        if (cachedPrimary != null && (secondaryVariant == null || cachedSecondary != null)) {
+            attemptCommit(sticker, plans, index, cachedPrimary, cachedSecondary, gen, targetPackage)
             return
         }
         deliveryExecutor.execute {
-            val file = store.prepareDelivery(sticker, plan.variant)
+            val primary = cachedPrimary ?: store.prepareDelivery(sticker, plan.variant)
+            val secondary = if (primary != null && secondaryVariant != null) {
+                cachedSecondary ?: store.prepareDelivery(sticker, secondaryVariant)
+            } else {
+                null
+            }
             main.post {
                 if (gen != inputGeneration) {
                     sending = false
                     return@post
                 }
-                if (file == null) {
+                if (primary == null) {
                     tryPlan(sticker, plans, index + 1, gen, targetPackage)
                 } else {
-                    attemptCommit(sticker, plans, index, file, gen, targetPackage)
+                    attemptCommit(sticker, plans, index, primary, secondary, gen, targetPackage)
                 }
             }
         }
@@ -847,6 +854,7 @@ class StickerImeService : InputMethodService() {
         plans: List<DeliveryPlan>,
         index: Int,
         file: File,
+        secondaryFile: File?,
         gen: Int,
         targetPackage: String?,
     ) {
@@ -857,7 +865,12 @@ class StickerImeService : InputMethodService() {
             return
         }
         val plan = plans[index]
-        val uri = store.contentUri(this, file)
+        val baseUri = store.contentUri(this, file)
+        val uri = if (secondaryFile != null) {
+            StickerFileProvider.registerAlternate(baseUri, file, secondaryFile)
+        } else {
+            baseUri
+        }
         editorInfo.packageName?.let {
             grantUriPermission(it, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
@@ -872,7 +885,10 @@ class StickerImeService : InputMethodService() {
             InputConnectionCompat.INPUT_CONTENT_GRANT_READ_URI_PERMISSION,
             null
         )
-        Log.d(TAG, "commit ${plan.variant}:${plan.mime} bytes=${file.length()} ok=$committed")
+        Log.d(
+            TAG,
+            "commit ${plan.variant}:${plan.mime}${secondaryFile?.let { "+${plan.secondaryVariant}" }.orEmpty()} bytes=${file.length()} ok=$committed"
+        )
         if (committed) {
             finishSend(sticker)
         } else {

@@ -356,6 +356,14 @@ class StickerStore(private val root: File, private val scratch: File) {
                     val bytes = compressWebpWithin(rendered, MAX_SQUARE_WEBP_BYTES, allowLossless = false) ?: return null
                     writeDelivery(dest) { it.write(bytes) }
                 }
+                DeliveryVariant.StaticGif -> {
+                    val bytes = AnimatedGif.encodeBitmaps(
+                        frames = listOf(rendered, rendered),
+                        frameDurationMs = STATIC_GIF_FRAME_MS,
+                        maxDim = STICKER_SIZE_PX,
+                    ) ?: return null
+                    writeDelivery(dest) { it.write(bytes) }
+                }
                 DeliveryVariant.FitWebp512 -> {
                     val bytes = compressWebpWithin(rendered, MAX_FIT_WEBP_BYTES) ?: return null
                     writeDelivery(dest) { it.write(bytes) }

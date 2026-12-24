@@ -19,6 +19,7 @@ internal const val MIME_JPEG = "image/jpeg"
 internal const val STICKER_SIZE_PX = 512
 internal const val MAX_SQUARE_WEBP_BYTES = 100_000
 internal const val MAX_FIT_WEBP_BYTES = 150_000
+internal const val STATIC_GIF_FRAME_MS = 10_000
 
 // Messenger advertises plain image/webp rather than a vendor sticker MIME, so package name is the
 // only signal that it expects a 512x512 square sticker payload for static stickers.
@@ -35,13 +36,23 @@ enum class DeliveryVariant(val tag: String, val ext: String) {
     Original("orig", ""),
     WhatsAppWebp("wa512", "wasticker"),
     SquareWebp512("sq512a", "webp"),
+    StaticGif("sgif512", "gif"),
     FitWebp512("fit512", "webp"),
     AnimatedGif("anim448", "gif"),
     Png("png", "png"),
 }
 
-/** A candidate representation and MIME type to commit to an editor. */
-data class DeliveryPlan(val variant: DeliveryVariant, val mime: String)
+/**
+ * A candidate representation and MIME type to commit to an editor. When [secondaryVariant] is set,
+ * [StickerFileProvider] serves [variant] on the first read and [secondaryVariant] on subsequent
+ * reads (used for Messenger where non-E2EE reads once into its GIF pipeline while E2EE hashes the
+ * first read and converts the second read into a native custom sticker).
+ */
+data class DeliveryPlan(
+    val variant: DeliveryVariant,
+    val mime: String,
+    val secondaryVariant: DeliveryVariant? = null,
+)
 
 /** Outbound representation produced when baking a send-time [StickerFx]. */
 enum class FxDeliveryKind(val tag: String, val ext: String, val sizePx: Int) {
@@ -180,8 +191,12 @@ fun negotiateDelivery(
     val plans = mutableListOf<DeliveryPlan>()
     when {
         hasExact(MIME_WASTICKER) -> plans += DeliveryPlan(DeliveryVariant.WhatsAppWebp, MIME_WASTICKER)
+        targetPackage in MESSENGER_PACKAGES && accepts(MIME_GIF) && accepts(MIME_WEBP) ->
+            plans += DeliveryPlan(DeliveryVariant.StaticGif, MIME_GIF, secondaryVariant = DeliveryVariant.SquareWebp512)
         targetPackage in MESSENGER_PACKAGES && accepts(MIME_WEBP) ->
             plans += DeliveryPlan(DeliveryVariant.SquareWebp512, MIME_WEBP)
+        targetPackage in MESSENGER_PACKAGES && accepts(MIME_GIF) ->
+            plans += DeliveryPlan(DeliveryVariant.StaticGif, MIME_GIF)
         hasExact(MIME_WEBP) || hasWildcard -> plans += DeliveryPlan(DeliveryVariant.FitWebp512, MIME_WEBP)
     }
 
@@ -200,7 +215,7 @@ fun negotiateDelivery(
 internal fun renderForVariant(source: Bitmap, variant: DeliveryVariant): Bitmap {
     val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     return when (variant) {
-        DeliveryVariant.WhatsAppWebp, DeliveryVariant.SquareWebp512 -> {
+        DeliveryVariant.WhatsAppWebp, DeliveryVariant.SquareWebp512, DeliveryVariant.StaticGif -> {
             val scale = minOf(
                 STICKER_SIZE_PX.toFloat() / source.width,
                 STICKER_SIZE_PX.toFloat() / source.height,

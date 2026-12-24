@@ -47,7 +47,7 @@ class StickerDeliveryTest {
     }
 
     @Test
-    fun messengerGets512SquareWebpWhenWebpAccepted() {
+    fun messengerGetsDualStaticGifAndSquareWebpWhenBothAccepted() {
         for (pkg in listOf("com.facebook.orca", "com.facebook.mlite")) {
             val plans = negotiateDelivery(
                 sourceFormat = ImageFormat.PNG,
@@ -58,7 +58,7 @@ class StickerDeliveryTest {
             assertEquals(
                 pkg,
                 listOf(
-                    DeliveryPlan(DeliveryVariant.SquareWebp512, MIME_WEBP),
+                    DeliveryPlan(DeliveryVariant.StaticGif, MIME_GIF, secondaryVariant = DeliveryVariant.SquareWebp512),
                     DeliveryPlan(DeliveryVariant.Original, MIME_PNG),
                 ),
                 plans,
@@ -67,14 +67,42 @@ class StickerDeliveryTest {
     }
 
     @Test
-    fun messengerWithoutWebpFallsBackToPng() {
-        val plans = negotiateDelivery(
+    fun messengerWithoutGifUsesSquareWebpAndWithoutWebpUsesStaticGif() {
+        val webpOnly = negotiateDelivery(
+            sourceFormat = ImageFormat.PNG,
+            isAnimatedWebp = false,
+            acceptedMimeTypes = arrayOf("image/png", "image/jpeg", "image/webp"),
+            targetPackage = "com.facebook.orca",
+        )
+        assertEquals(
+            listOf(
+                DeliveryPlan(DeliveryVariant.SquareWebp512, MIME_WEBP),
+                DeliveryPlan(DeliveryVariant.Original, MIME_PNG),
+            ),
+            webpOnly,
+        )
+
+        val gifOnly = negotiateDelivery(
             sourceFormat = ImageFormat.PNG,
             isAnimatedWebp = false,
             acceptedMimeTypes = arrayOf("image/png", "image/jpeg", "image/gif"),
             targetPackage = "com.facebook.orca",
         )
-        assertEquals(listOf(DeliveryPlan(DeliveryVariant.Original, MIME_PNG)), plans)
+        assertEquals(
+            listOf(
+                DeliveryPlan(DeliveryVariant.StaticGif, MIME_GIF),
+                DeliveryPlan(DeliveryVariant.Original, MIME_PNG),
+            ),
+            gifOnly,
+        )
+
+        val pngOnly = negotiateDelivery(
+            sourceFormat = ImageFormat.PNG,
+            isAnimatedWebp = false,
+            acceptedMimeTypes = arrayOf("image/png", "image/jpeg"),
+            targetPackage = "com.facebook.orca",
+        )
+        assertEquals(listOf(DeliveryPlan(DeliveryVariant.Original, MIME_PNG)), pngOnly)
     }
 
     @Test
