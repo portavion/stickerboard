@@ -1,6 +1,9 @@
 package com.portavion.stickerboard
 
+import java.io.File
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class EditorTest {
@@ -37,5 +40,72 @@ class EditorTest {
                 assertEquals(SaveAction.Write(style), resolveSaveAction(hasSavedLook, style, photoEdited = true))
             }
         }
+    }
+
+    @Test
+    fun fxChangesWriteSavedLookAndNeverClearAnActiveEffect() {
+        assertEquals(
+            SaveAction.None,
+            resolveSaveAction(
+                hasSavedLook = true,
+                chosen = Style.Saved,
+                photoEdited = false,
+                fx = StickerFx.Hellfire,
+                savedFx = StickerFx.Hellfire,
+            ),
+        )
+        assertEquals(
+            SaveAction.Write(Style.Saved),
+            resolveSaveAction(
+                hasSavedLook = true,
+                chosen = Style.Saved,
+                photoEdited = false,
+                fx = StickerFx.None,
+                savedFx = StickerFx.Hellfire,
+            ),
+        )
+        assertEquals(
+            SaveAction.Write(Style.Saved),
+            resolveSaveAction(
+                hasSavedLook = true,
+                chosen = Style.Saved,
+                photoEdited = false,
+                fx = StickerFx.Kirakira,
+                savedFx = StickerFx.Hellfire,
+            ),
+        )
+        assertEquals(
+            SaveAction.Write(Style.Original),
+            resolveSaveAction(
+                hasSavedLook = true,
+                chosen = Style.Original,
+                photoEdited = false,
+                fx = StickerFx.Hellfire,
+                savedFx = StickerFx.Hellfire,
+            ),
+        )
+        assertEquals(
+            SaveAction.ClearLook,
+            resolveSaveAction(
+                hasSavedLook = true,
+                chosen = Style.Original,
+                photoEdited = false,
+                fx = StickerFx.None,
+                savedFx = StickerFx.Hellfire,
+            ),
+        )
+    }
+
+    @Test
+    fun loadingASavedStickerDoesNotWarmTheCutoutModel() {
+        val original = ImageFile(File("photo.png"), ImageFormat.PNG)
+        val look = ImageFile(File("looks/photo.png"), ImageFormat.PNG)
+        val unedited = Sticker(original, look = null)
+        val saved = Sticker(original, look = look, fx = StickerFx.Hellfire)
+
+        assertTrue(Editor.Loading(unedited).needsCutoutModel)
+        assertFalse(Editor.Loading(saved).needsCutoutModel)
+        assertFalse(Editor.Unreadable(unedited).needsCutoutModel)
+        assertFalse(Editor.Unreadable(saved).needsCutoutModel)
     }
 }

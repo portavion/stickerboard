@@ -1,8 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="editor_title">Make a sticker</string>
+    <string name="editor_edit_sticker">Edit sticker</string>
     <string name="editor_edit_photo">Edit photo</string>
     <string name="editor_back_to_edit">Back to Edit photo</string>
+    <string name="editor_back_to_sticker">Back to Edit sticker</string>
     <string name="editor_next">Next</string>
     <string name="look_save">Save</string>
     <string name="look_close">Close</string>

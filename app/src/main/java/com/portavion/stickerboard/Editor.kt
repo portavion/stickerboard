@@ -18,6 +18,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -128,7 +129,7 @@ sealed interface SaveAction {
 
 /**
  * What saving [chosen] takes, given whether the sticker already has a saved look and saved [savedFx].
- * With [photoEdited] or a changed [fx], even [Style.Original] is written because the output differs
+ * With [photoEdited] or an active [fx], even [Style.Original] is written because the output differs
  * from the original file.
  */
 fun resolveSaveAction(
@@ -141,15 +142,16 @@ fun resolveSaveAction(
     val sending = if (hasSavedLook) Style.Saved else Style.Original
     return when {
         photoEdited -> SaveAction.Write(chosen)
-        fx != savedFx -> if (fx == StickerFx.None && chosen == Style.Original) SaveAction.ClearLook else SaveAction.Write(chosen)
-        chosen == sending -> SaveAction.None
-        chosen == Style.Original -> SaveAction.ClearLook
+        chosen == sending && fx == savedFx -> SaveAction.None
+        chosen == Style.Original && fx == StickerFx.None -> SaveAction.ClearLook
         else -> SaveAction.Write(chosen)
     }
 }
 
 /** How far the cutout has got. The photo can be saved in every one of these. */
 sealed interface CutoutState {
+    /** Opened straight on a saved sticker without running a fresh cutout. */
+    data object Idle : CutoutState
     data object Running : CutoutState
     data class Done(val cut: Raster) : CutoutState
     data class Failed(val why: Segmentation.Failure) : CutoutState
@@ -186,6 +188,17 @@ sealed interface EditorStep {
 /** The editor screen's whole state. The UI renders it and nothing else. */
 sealed interface Editor {
     val sticker: Sticker
+
+    /** Whether the segmentation model should stay loaded in memory for this state. */
+    val needsCutoutModel: Boolean
+        get() = when (this) {
+            is Loading -> sticker.look == null
+            is Unreadable -> false
+            is Ready -> when (step) {
+                is EditorStep.Adjust -> true
+                is EditorStep.StyleStage -> step.cutout !is CutoutState.Idle
+            }
+        }
 
     /** The original is still decoding. */
     data class Loading(override val sticker: Sticker) : Editor
@@ -258,8 +271,11 @@ class EditorSession private constructor(
         val ready = state as? Editor.Ready ?: return
         val edit = (ready.step as? EditorStep.Adjust)?.edit ?: return
         val left = leftStyles
-        if (left != null && left.cutout !is CutoutState.Running &&
-            left.appliedEdit.orientation == edit.orientation && left.appliedEdit.crop == edit.crop
+        if (left != null &&
+            left.cutout !is CutoutState.Idle &&
+            left.cutout !is CutoutState.Running &&
+            left.appliedEdit.orientation == edit.orientation &&
+            left.appliedEdit.crop == edit.crop
         ) {
             state = ready.copy(step = left.copy(appliedEdit = edit))
             return
@@ -280,14 +296,33 @@ class EditorSession private constructor(
         startCutout()
     }
 
-    /** Goes back to the photo edit, stopping a cutout that is still running. */
+    /** Goes to the photo edit, stopping a cutout that is still running. */
     fun backToAdjust() {
         val ready = state as? Editor.Ready ?: return
         val styles = ready.step as? EditorStep.StyleStage ?: return
         if (styles.saving) return
         segmentJob?.cancel()
-        leftStyles = styles
+        leftStyles = if (styles.cutout is CutoutState.Idle) {
+            leftStyles?.copy(fx = styles.fx, chosen = styles.chosen) ?: styles
+        } else {
+            styles
+        }
         state = ready.copy(step = adjustStep(ready.source, styles.appliedEdit))
+    }
+
+    /** Returns from photo editing to the saved sticker without running a fresh cutout. */
+    fun backToSaved() {
+        val ready = state as? Editor.Ready ?: return
+        val saved = ready.saved ?: return
+        if (ready.step !is EditorStep.Adjust) return
+        state = ready.copy(
+            step = savedStyleStep(
+                ready.source,
+                saved,
+                fx = leftStyles?.fx ?: sticker.fx,
+                chosen = leftStyles?.chosen,
+            )
+        )
     }
 
     /** Puts [style] on the stage. */
@@ -344,7 +379,12 @@ class EditorSession private constructor(
                 return@launch
             }
             val saved = withContext(Dispatchers.IO) { sticker.look?.let { StickerStore.decode(it, maxPx = 1024) } }
-            state = Editor.Ready(sticker, source, saved, adjustStep(source, PhotoEdit()))
+            val step = if (saved != null) {
+                savedStyleStep(source, saved, sticker.fx)
+            } else {
+                adjustStep(source, PhotoEdit())
+            }
+            state = Editor.Ready(sticker, source, saved, step)
         }
     }
 
@@ -379,6 +419,19 @@ class EditorSession private constructor(
     private fun adjustStep(source: Bitmap, edit: PhotoEdit) =
         EditorStep.Adjust(edit, orientedPhoto(source, edit.orientation))
 
+    private fun savedStyleStep(
+        source: Bitmap,
+        saved: Bitmap,
+        fx: StickerFx,
+        chosen: Style? = null,
+    ) = EditorStep.StyleStage(
+        appliedEdit = PhotoEdit(),
+        cutout = CutoutState.Idle,
+        previews = mapOf(Style.Saved to saved, Style.Original to source),
+        chosen = chosen?.takeIf { it == Style.Saved || it == Style.Original },
+        fx = fx,
+    )
+
     private fun orientedPhoto(source: Bitmap, orientation: Orientation): Bitmap =
         oriented.getOrPut(orientation) { source.applyOrientation(orientation) }
 
@@ -407,7 +460,14 @@ fun EditorRoute(session: EditorSession, store: StickerStore, onDone: () -> Unit)
         }
     }
     BackHandler {
-        if ((session.state as? Editor.Ready)?.step is EditorStep.StyleStage) session.backToAdjust() else close()
+        val ready = session.state as? Editor.Ready
+        when (val step = ready?.step) {
+            is EditorStep.StyleStage ->
+                if (step.cutout is CutoutState.Idle) close() else session.backToAdjust()
+            is EditorStep.Adjust ->
+                if (ready.saved != null) session.backToSaved() else close()
+            null -> close()
+        }
     }
     val colors = MaterialTheme.colorScheme
     Column(
@@ -417,13 +477,41 @@ fun EditorRoute(session: EditorSession, store: StickerStore, onDone: () -> Unit)
             .safeDrawingPadding()
     ) {
         val state = session.state
+        if (state is Editor.Loading && state.sticker.look != null) {
+            TopBar(
+                title = R.string.editor_edit_sticker,
+                navigation = {
+                    IconButton(onClick = close) {
+                        Icon(Icons.Rounded.Close, contentDescription = stringResource(R.string.look_close))
+                    }
+                },
+            ) {
+                Button(onClick = {}, enabled = false) { Text(stringResource(R.string.look_save)) }
+            }
+            Box(
+                Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .clip(RoundedCornerShape(24.dp))
+                    .drawBehind { drawCheckerboard(colors.surfaceContainerLowest, colors.surfaceContainer) }
+            )
+            return@Column
+        }
         val step = (state as? Editor.Ready)?.step
         if (state is Editor.Ready && step is EditorStep.StyleStage) {
+            val savedView = step.cutout is CutoutState.Idle
             TopBar(
-                title = R.string.editor_title,
+                title = if (savedView) R.string.editor_edit_sticker else R.string.editor_title,
                 navigation = {
-                    IconButton(onClick = session::backToAdjust, enabled = !step.saving) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = stringResource(R.string.editor_back_to_edit))
+                    if (savedView) {
+                        IconButton(onClick = close, enabled = !step.saving) {
+                            Icon(Icons.Rounded.Close, contentDescription = stringResource(R.string.look_close))
+                        }
+                    } else {
+                        IconButton(onClick = session::backToAdjust, enabled = !step.saving) {
+                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = stringResource(R.string.editor_back_to_edit))
+                        }
                     }
                 },
             ) {
@@ -454,11 +542,18 @@ fun EditorRoute(session: EditorSession, store: StickerStore, onDone: () -> Unit)
             return@Column
         }
 
+        val canBackToSaved = state is Editor.Ready && state.saved != null
         TopBar(
             title = R.string.editor_edit_photo,
             navigation = {
-                IconButton(onClick = close) {
-                    Icon(Icons.Rounded.Close, contentDescription = stringResource(R.string.look_close))
+                if (canBackToSaved) {
+                    IconButton(onClick = session::backToSaved) {
+                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = stringResource(R.string.editor_back_to_sticker))
+                    }
+                } else {
+                    IconButton(onClick = close) {
+                        Icon(Icons.Rounded.Close, contentDescription = stringResource(R.string.look_close))
+                    }
                 }
             },
         ) {
@@ -688,7 +783,7 @@ private fun ColumnScope.StyleStage(
 
     when (val cutout = step.cutout) {
         is CutoutState.Running -> PlaceholderTiles()
-        is CutoutState.Done -> Column(
+        is CutoutState.Idle, is CutoutState.Done -> Column(
             Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -698,7 +793,10 @@ private fun ColumnScope.StyleStage(
                 onPick = onPickFx,
             )
             Row(
-                Modifier.fillMaxWidth().padding(horizontal = 16.dp).selectableGroup(),
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .then(if (cutout is CutoutState.Done) Modifier.selectableGroup() else Modifier),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 step.previews.forEach { (style, bitmap) ->
@@ -716,6 +814,13 @@ private fun ColumnScope.StyleStage(
                         selected = style == step.activeStyle,
                         sending = style == sending && step.appliedEdit.isIdentity && step.fx == savedFx,
                         onClick = { onPick(style) },
+                    )
+                }
+                if (cutout is CutoutState.Idle) {
+                    ActionTile(
+                        label = R.string.editor_edit_photo,
+                        enabled = !step.saving,
+                        onClick = onEditPhoto,
                     )
                 }
             }
@@ -873,6 +978,54 @@ private fun RowScope.StyleTile(
                         .padding(6.dp)
                         .background(colors.surfaceContainerLowest, RoundedCornerShape(5.dp))
                         .padding(horizontal = 5.dp, vertical = 3.dp),
+                )
+            }
+        }
+        Text(
+            stringResource(label),
+            style = MaterialTheme.typography.labelLarge,
+            textAlign = TextAlign.Center,
+            maxLines = 2,
+        )
+    }
+}
+
+@Composable
+private fun RowScope.ActionTile(
+    label: Int,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val tileShape = RoundedCornerShape(18.dp)
+    Column(
+        modifier = Modifier
+            .weight(1f)
+            .then(if (enabled) Modifier.clickable(role = Role.Button, onClick = onClick) else Modifier.alpha(0.5f)),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .aspectRatio(1f)
+                .clip(tileShape)
+                .background(colors.surfaceContainerLowest)
+                .border(1.dp, colors.outlineVariant, tileShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Box(
+                Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .background(colors.primaryContainer),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    painterResource(R.drawable.ic_ed_content_cut),
+                    contentDescription = null,
+                    tint = colors.primary,
+                    modifier = Modifier.size(22.dp),
                 )
             }
         }
