@@ -57,6 +57,7 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.ThumbUp
@@ -79,6 +80,7 @@ import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -96,6 +98,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
@@ -106,9 +110,11 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.res.colorResource
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -128,6 +134,9 @@ sealed interface LibraryOverlay {
 
     /** The viewer for a GIF, which can't be edited. */
     data class ViewingGif(val sticker: Sticker) : LibraryOverlay
+
+    /** The animation shop. */
+    data class Shopping(val session: ShopSession) : LibraryOverlay
 }
 
 /**
@@ -142,6 +151,7 @@ class LibraryState(context: Context) {
     private val app = context.applicationContext
     private val prefs = app.getSharedPreferences("library", Context.MODE_PRIVATE)
     private val ranks = RankStore.of(app)
+    private val fxStore = FxEntitlementStore.of(app)
 
     /** Where the stickers live on disk. */
     val store = StickerStore(app)
@@ -171,7 +181,11 @@ class LibraryState(context: Context) {
     /** Stem of the sticker added last, marked NEW until the next touch. */
     var newest by mutableStateOf<String?>(null)
 
-    /** The open editor or GIF viewer, or null while the grid shows. */
+    /** Which animations are unlocked and which shop banners are dismissed. */
+    var entitlements by mutableStateOf(fxStore.read())
+        private set
+
+    /** The open editor, GIF viewer or shop, or null while the grid shows. */
     var overlay by mutableStateOf<LibraryOverlay?>(null)
 
     /** Whether an open editor needs the segmentation model in memory. */
@@ -206,6 +220,16 @@ class LibraryState(context: Context) {
             return shelves[shelf].filterNot { it.item.stem in gone }
         }
 
+    /** The [library] with favourites first, then recents. */
+    val topStickers: List<Sticker>
+        get() {
+            val here = library.mapTo(HashSet()) { it.stem }
+            return (shelves.favourites + shelves.recents + shelves.library)
+                .map { it.item }
+                .filter { it.stem in here }
+                .distinctBy { it.stem }
+        }
+
     /** Whether every selected sticker is already a favourite, so the star removes them. */
     val selectionPinned: Boolean
         get() = visible.filter { it.item.stem in selected }.all { it.pinned }
@@ -218,8 +242,9 @@ class LibraryState(context: Context) {
             return shelves.favourites.find { it.item.stem == stem }
         }
 
-    /** Re-reads the stickers on disk, their pins and recents, and whether the keyboard is turned on. */
+    /** Re-reads the stickers on disk, their pins and recents, the unlocks, and whether the keyboard is turned on. */
     fun refresh() {
+        entitlements = fxStore.read()
         shelves = ranks.shelves(store)
         // A sticker that left the shelf on screen can't stay selected where nobody sees it.
         val here = visible.mapTo(HashSet()) { it.item.stem }
@@ -278,6 +303,62 @@ class LibraryState(context: Context) {
         overlay = LibraryOverlay.Editing(EditorSession.start(app, scope, sticker))
     }
 
+    /** Opens the shop, on [initialSheet] when given, unless an [overlay] is already open. */
+    fun openShop(scope: CoroutineScope, initialSheet: ShopSheet? = null) {
+        if (overlay != null) return
+        overlay = LibraryOverlay.Shopping(ShopSession.start(scope, topStickers, initialSheet))
+    }
+
+    /** Leaves the shop, if it is open, for the library. */
+    fun closeShop() {
+        val shop = overlay as? LibraryOverlay.Shopping ?: return
+        shop.session.cancel()
+        overlay = null
+    }
+
+    /**
+     * Leaves the shop for the editor on [sticker] with [fx] picked. With no [sticker] it returns to
+     * the library and says to add one.
+     */
+    fun openWithFx(scope: CoroutineScope, sticker: Sticker?, fx: StickerFx) {
+        closeShop()
+        if (sticker == null) {
+            scope.launch { say(app.getString(R.string.shop_no_sticker, app.getString(fx.labelRes))) }
+            return
+        }
+        if (!hintSeen) dismissHint()
+        overlay = LibraryOverlay.Editing(EditorSession.start(app, scope, sticker, fx))
+    }
+
+    /** Unlocks [fx]. */
+    fun unlockFx(scope: CoroutineScope, fx: StickerFx) {
+        entitlements = fxStore.unlock(fx)
+        confirmUnlock(scope, fx.labelRes)
+    }
+
+    /** Unlocks every animation in [pack]. */
+    fun unlockPack(scope: CoroutineScope, pack: FxPack) {
+        entitlements = fxStore.unlockPack(pack)
+        confirmUnlock(scope, pack.titleRes)
+    }
+
+    private fun confirmUnlock(scope: CoroutineScope, name: Int) {
+        val shop = overlay as? LibraryOverlay.Shopping ?: return
+        if (shop.session.sheet != null) return
+        scope.launch { say(app.getString(R.string.shop_unlocked, app.getString(name))) }
+    }
+
+    /** Hides the banner [bannerId] for good. */
+    fun dismissBanner(bannerId: String) {
+        entitlements = fxStore.dismissBanner(bannerId)
+    }
+
+    /** Locks the shop's animations again and brings its banners back, so testers can replay the flow. */
+    fun resetBetaUnlocks(scope: CoroutineScope) {
+        entitlements = fxStore.resetToStarter()
+        scope.launch { say(app.getString(R.string.shop_reset_done)) }
+    }
+
     /**
      * Shows [message], replacing any snackbar on screen. A replaced snackbar resolves as
      * dismissed, so a pending delete behind it goes through.
@@ -312,7 +393,10 @@ class LibraryState(context: Context) {
                 app.resources.getQuantityString(R.plurals.lib_added, added.size, added.size),
                 one?.let { app.getString(R.string.lib_make_sticker) },
             )
-            if (result == SnackbarResult.ActionPerformed && one != null) open(scope, one)
+            if (result == SnackbarResult.ActionPerformed && one != null) {
+                closeShop()
+                open(scope, one)
+            }
         }
     }
 
@@ -417,14 +501,33 @@ fun LibraryScreen(state: LibraryState) {
 
     when (val open = state.overlay) {
         is LibraryOverlay.Editing -> {
-            EditorRoute(open.session, state.store, onDone = {
-                state.overlay = null
-                state.refresh()
-            })
+            EditorRoute(
+                open.session,
+                state.store,
+                entitlements = state.entitlements,
+                onUnlockFx = { state.unlockFx(scope, it) },
+                onUnlockPack = { state.unlockPack(scope, it) },
+                onDone = {
+                    state.overlay = null
+                    state.refresh()
+                },
+            )
             return
         }
         is LibraryOverlay.ViewingGif -> {
             GifViewerRoute(open.sticker, onClose = { state.overlay = null })
+            return
+        }
+        is LibraryOverlay.Shopping -> {
+            ShopRoute(
+                open.session,
+                state.entitlements,
+                state.snackbar,
+                onUnlockFx = { state.unlockFx(scope, it) },
+                onUnlockPack = { state.unlockPack(scope, it) },
+                onTryInEditor = { fx -> state.openWithFx(scope, open.session.activePreviewSticker, fx) },
+                onClose = state::closeShop,
+            )
             return
         }
         null -> Unit
@@ -493,6 +596,26 @@ fun LibraryScreen(state: LibraryState) {
                     title = { Wordmark(fontSize = 26.sp) },
                     actions = {
                         Box {
+                            Surface(
+                                onClick = { state.openShop(scope) },
+                                shape = CircleShape,
+                                color = colors.primaryContainer,
+                                contentColor = colors.onPrimaryContainer,
+                            ) {
+                                Row(
+                                    Modifier.padding(start = 10.dp, end = 14.dp, top = 7.dp, bottom = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Star, null, Modifier.size(18.dp))
+                                    Text(stringResource(R.string.shop_open), style = MaterialTheme.typography.labelLarge)
+                                }
+                            }
+                            if (state.entitlements.lockedStoreCount() > 0) {
+                                Box(Modifier.align(Alignment.TopEnd).padding(top = 8.dp, end = 2.dp).size(8.dp).background(colors.error, CircleShape))
+                            }
+                        }
+                        Box {
                             IconButton(onClick = { menuOpen = true }) {
                                 Icon(Icons.Rounded.MoreVert, stringResource(R.string.lib_more))
                             }
@@ -519,6 +642,16 @@ fun LibraryScreen(state: LibraryState) {
                                     },
                                 )
                                 HorizontalDivider()
+                                if (state.entitlements != FxEntitlements()) {
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(R.string.shop_reset)) },
+                                        leadingIcon = { Icon(Icons.Rounded.Refresh, null) },
+                                        onClick = {
+                                            menuOpen = false
+                                            state.resetBetaUnlocks(scope)
+                                        },
+                                    )
+                                }
                                 DropdownMenuItem(
                                     text = { Text(stringResource(R.string.privacy_policy)) },
                                     leadingIcon = { Icon(Icons.Rounded.Lock, null) },
@@ -721,6 +854,26 @@ fun LibraryScreen(state: LibraryState) {
                             }
                         }
                     }
+                }
+            }
+
+            state.entitlements.activeBanner()?.let { banner ->
+                item(key = "header/banner", span = { GridItemSpan(maxLineSpan) }) {
+                    DropBanner(
+                        banner = banner,
+                        sticker = state.topStickers.firstOrNull(),
+                        onOpen = {
+                            state.openShop(
+                                scope,
+                                when (val target = banner.target) {
+                                    is BannerTarget.Pack -> FxCatalog.pack(target.packId)?.let(ShopSheet::Pack)
+                                    is BannerTarget.Single -> ShopSheet.Single(target.fx)
+                                    BannerTarget.Shop -> null
+                                },
+                            )
+                        },
+                        onDismiss = { state.dismissBanner(banner.id) },
+                    )
                 }
             }
 
@@ -1023,6 +1176,67 @@ fun LibraryScreen(state: LibraryState) {
                     }
                 }
             }
+        }
+    }
+}
+
+/** The shop announcement at the top of the library, with [sticker] or the mascot glowing beside it. */
+@Composable
+private fun DropBanner(banner: AnnouncementBanner, sticker: Sticker?, onOpen: () -> Unit, onDismiss: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(20.dp))
+            .background(Brush.linearGradient(listOf(Color(0xFF1F223A), Color(0xFF28347B), Color(0xFF2E3FA1))))
+            .clickable(onClick = onOpen)
+            .padding(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        val glow = listOf(Color(0xFF000000 or banner.previewFx.colorA.toLong()), Color(0xFF000000 or banner.previewFx.colorB.toLong()))
+        Box(
+            Modifier
+                .size(48.dp)
+                .clip(RoundedCornerShape(13.dp))
+                .background(colorResource(R.color.sb_crop_stage))
+                .background(Brush.radialGradient(glow.map { it.copy(alpha = 0.55f) } + Color.Transparent))
+                .clearAndSetSemantics {},
+            contentAlignment = Alignment.Center,
+        ) {
+            if (sticker != null) {
+                StickerThumb(sticker, Modifier.size(36.dp))
+            } else {
+                Image(remember { mascotBitmap(192).asImageBitmap() }, contentDescription = null, modifier = Modifier.size(40.dp))
+            }
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            ShopTag(stringResource(banner.tagRes), colors.tertiary, colors.onTertiary)
+            Text(
+                stringResource(banner.titleRes),
+                style = MaterialTheme.typography.titleLarge.copy(fontSize = 16.sp, lineHeight = 20.sp),
+                color = Color.White,
+            )
+            Text(
+                stringResource(banner.bodyRes),
+                style = MaterialTheme.typography.bodySmall,
+                color = Color.White.copy(alpha = 0.8f),
+            )
+        }
+        Button(
+            onClick = onOpen,
+            colors = ButtonDefaults.buttonColors(containerColor = colors.tertiary, contentColor = colors.onTertiary),
+            contentPadding = PaddingValues(horizontal = 14.dp),
+        ) { Text(stringResource(banner.ctaRes), fontWeight = FontWeight.Bold) }
+        Box(
+            Modifier
+                .size(30.dp)
+                .clip(CircleShape)
+                .background(Color.White.copy(alpha = 0.16f))
+                .clickable(onClickLabel = stringResource(R.string.shop_banner_dismiss), onClick = onDismiss),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(Icons.Rounded.Close, stringResource(R.string.shop_banner_dismiss), Modifier.size(16.dp), tint = Color.White)
         }
     }
 }
