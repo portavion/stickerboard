@@ -23,7 +23,7 @@ class MainActivity : ComponentActivity() {
         if (savedInstanceState == null) importShared(intent)
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                snapshotFlow { library.session?.state?.needsCutoutModel == true }.collectLatest { needed ->
+                snapshotFlow { library.needsCutoutModel }.collectLatest { needed ->
                     if (needed) CutoutModel.keepLoaded(applicationContext)
                 }
             }

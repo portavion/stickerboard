@@ -42,4 +42,5 @@
     <string name="look_no_subject_body">Crop closer to one thing, or try a photo where it stands out from the background.</string>
     <string name="look_crashed">Couldn\'t cut out this photo</string>
     <string name="look_crashed_body">Something went wrong while cutting it out. Try again.</string>
+    <string name="gif_viewer_title">GIF</string>
 </resources>
