@@ -66,17 +66,30 @@ class FxBaker {
         size: Int = STICKER_SIZE_PX,
         frameCount: Int = fx.frameCount,
     ): List<ByteArray>? {
+        val count = frameCount.coerceAtLeast(1)
+        return bakeRgbaAt(source, fx, size, List(count) { it.toFloat() / count.toFloat() })
+    }
+
+    /**
+     * Renders the one [Bitmap] frame of [fx] at [loopT] (0 to 1 through the loop) applied to [source]
+     * at `[size] x [size]`. Returns null if EGL / GLES 3.0 initialization fails on the device.
+     */
+    fun bakePreviewFrame(source: Bitmap, fx: StickerFx, size: Int, loopT: Float): Bitmap? {
+        val raw = bakeRgbaAt(source, fx, size, listOf(loopT))?.single() ?: return null
+        val argb = IntArray(size * size).also { rgbaBytesToArgbInts(raw, it) }
+        return Bitmap.createBitmap(argb, size, size, Bitmap.Config.ARGB_8888)
+    }
+
+    private fun bakeRgbaAt(source: Bitmap, fx: StickerFx, size: Int, loopTs: List<Float>): List<ByteArray>? {
         val gl = ensureEngine(size) ?: return null
         if (!gl.makeCurrent()) return null
         val padded = padStickerForFx(source, size, fx)
         return try {
             gl.uploadSticker(padded, computeSdf = fx.needsSdf)
-            val count = frameCount.coerceAtLeast(1)
             val byteLen = size * size * 4
             val readBuf = ByteBuffer.allocateDirect(byteLen).order(ByteOrder.nativeOrder())
-            val frames = ArrayList<ByteArray>(count)
-            for (i in 0 until count) {
-                val loopT = i.toFloat() / count.toFloat()
+            val frames = ArrayList<ByteArray>(loopTs.size)
+            for (loopT in loopTs) {
                 gl.draw(
                     fx = fx,
                     loopT = loopT,
@@ -197,8 +210,12 @@ class FxPreviewView(context: Context, private val backdropColor: Int) :
 
     /** Stops the render loop and releases GPU resources if active. */
     fun stopPreview() {
-        running = false
         pendingSticker = null
+        stopRenderThread()
+    }
+
+    private fun stopRenderThread() {
+        running = false
         val h = handler
         val t = thread
         handler = null
@@ -240,7 +257,7 @@ class FxPreviewView(context: Context, private val backdropColor: Int) :
     }
 
     override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
-        stopPreview()
+        stopRenderThread()
         return true
     }
 

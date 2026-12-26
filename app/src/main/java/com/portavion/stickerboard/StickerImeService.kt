@@ -57,6 +57,8 @@ import kotlin.math.max
 class StickerImeService : InputMethodService() {
     private val store by lazy { StickerStore(this) }
     private val ranks by lazy { RankStore.of(this) }
+    private val fxStore by lazy { FxEntitlementStore.of(this) }
+    private var entitlements = FxEntitlements()
     private val main = Handler(Looper.getMainLooper())
     private val deliveryExecutor = Executors.newSingleThreadExecutor()
     private val fxBaker = FxBaker()
@@ -459,6 +461,8 @@ class StickerImeService : InputMethodService() {
         val columns = max(MIN_COLUMNS, (metrics.widthPixels / metrics.density / CELL_DP).toInt())
         (list?.layoutManager as? GridLayoutManager)?.spanCount = columns
         shelves = ranks.shelves(store)
+        entitlements = fxStore.read()
+        if (!entitlements.isUnlocked(lastFx)) lastFx = StickerFx.Hellfire
         val tabVisibility = if (shelves.libraryEmpty) View.GONE else View.VISIBLE
         tabs.values.forEach { it.visibility = tabVisibility }
         fxToggle?.visibility = tabVisibility
@@ -544,7 +548,8 @@ class StickerImeService : InputMethodService() {
         val onAccent = getColor(R.color.sb_on_accent)
         val surface = getColor(R.color.sb_surface)
         val ink = getColor(R.color.sb_ink)
-        for ((index, fx) in StickerFx.entries.withIndex()) {
+        val offered = StickerFx.entries.filter { entitlements.isUnlocked(it) || it == sheetSticker?.fx }
+        for ((index, fx) in offered.withIndex()) {
             val isSelected = fx == selected
             val label = getString(fx.labelRes)
             val chip = TextView(this).apply {
@@ -624,7 +629,7 @@ class StickerImeService : InputMethodService() {
         sheetChipRow?.let { row ->
             populateFxChips(row, selected = fx) { picked ->
                 sheetFx = picked
-                if (picked != StickerFx.None) lastFx = picked
+                if (picked != StickerFx.None && entitlements.isUnlocked(picked)) lastFx = picked
                 sheetPreview?.setFx(picked)
                 syncSheetUi()
             }

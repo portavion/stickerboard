@@ -97,6 +97,29 @@ class EditorTest {
     }
 
     @Test
+    fun aLockedEffectIsNeverSavedUntilItIsUnlocked() {
+        val locked = FxEntitlements()
+        val unlocked = locked.unlock(StickerFx.Polychrome)
+        for (hasSavedLook in listOf(false, true)) {
+            for (photoEdited in listOf(false, true)) {
+                for (style in styles) {
+                    val save = { entitlements: FxEntitlements ->
+                        resolveSaveAction(
+                            hasSavedLook,
+                            style,
+                            photoEdited,
+                            fx = StickerFx.Polychrome,
+                            isFxUnlocked = entitlements.isUnlocked(StickerFx.Polychrome),
+                        )
+                    }
+                    assertEquals(SaveAction.Locked, save(locked))
+                    assertEquals(SaveAction.Write(style), save(unlocked))
+                }
+            }
+        }
+    }
+
+    @Test
     fun loadingASavedStickerDoesNotWarmTheCutoutModel() {
         val original = ImageFile(File("photo.png"), ImageFormat.PNG)
         val look = ImageFile(File("looks/photo.png"), ImageFormat.PNG)

@@ -12,8 +12,6 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -24,6 +22,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
@@ -43,11 +42,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -57,6 +58,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -120,6 +122,9 @@ sealed interface SaveAction {
     /** The keyboard already sends this. */
     data object None : SaveAction
 
+    /** The effect is still locked. It can be previewed but not saved. */
+    data object Locked : SaveAction
+
     /** Deletes the saved look, so the keyboard sends the original file. */
     data object ClearLook : SaveAction
 
@@ -130,7 +135,7 @@ sealed interface SaveAction {
 /**
  * What saving [chosen] takes, given whether the sticker already has a saved look and saved [savedFx].
  * With [photoEdited] or an active [fx], even [Style.Original] is written because the output differs
- * from the original file.
+ * from the original file. A locked [fx] is never written, which [isFxUnlocked] false says.
  */
 fun resolveSaveAction(
     hasSavedLook: Boolean,
@@ -138,9 +143,11 @@ fun resolveSaveAction(
     photoEdited: Boolean,
     fx: StickerFx = StickerFx.None,
     savedFx: StickerFx = StickerFx.None,
+    isFxUnlocked: Boolean = true,
 ): SaveAction {
     val sending = if (hasSavedLook) Style.Saved else Style.Original
     return when {
+        !isFxUnlocked -> SaveAction.Locked
         photoEdited -> SaveAction.Write(chosen)
         chosen == sending && fx == savedFx -> SaveAction.None
         chosen == Style.Original && fx == StickerFx.None -> SaveAction.ClearLook
@@ -216,22 +223,27 @@ sealed interface Editor {
         /** The style the keyboard sends today. */
         val sending: Style get() = if (sticker.look == null) Style.Original else Style.Saved
 
-        val saveAction: SaveAction
-            get() = when (step) {
-                is EditorStep.Adjust -> SaveAction.None
-                is EditorStep.StyleStage ->
-                    resolveSaveAction(
-                        sticker.look != null,
-                        step.activeStyle,
-                        photoEdited = !step.appliedEdit.isIdentity,
-                        fx = step.fx,
-                        savedFx = sticker.fx,
-                    )
-            }
+        /** What saving does now, given what [entitlements] unlock. */
+        fun saveAction(entitlements: FxEntitlements): SaveAction = when (step) {
+            is EditorStep.Adjust -> SaveAction.None
+            is EditorStep.StyleStage ->
+                resolveSaveAction(
+                    sticker.look != null,
+                    step.activeStyle,
+                    photoEdited = !step.appliedEdit.isIdentity,
+                    fx = step.fx,
+                    savedFx = sticker.fx,
+                    isFxUnlocked = entitlements.isUnlocked(step.fx),
+                )
+        }
 
         val saving: Boolean get() = step is EditorStep.StyleStage && step.saving
 
-        val canSave: Boolean get() = !saving && saveAction != SaveAction.None
+        /** Whether Save has something to do that [entitlements] allow. */
+        fun canSave(entitlements: FxEntitlements): Boolean = !saving && when (saveAction(entitlements)) {
+            SaveAction.None, SaveAction.Locked -> false
+            SaveAction.ClearLook, is SaveAction.Write -> true
+        }
     }
 }
 
@@ -244,6 +256,7 @@ class EditorSession private constructor(
     val sticker: Sticker,
     private val context: Context,
     private val scope: CoroutineScope,
+    private val initialFx: StickerFx?,
 ) {
     var state: Editor by mutableStateOf(Editor.Loading(sticker))
         private set
@@ -290,7 +303,7 @@ class EditorSession private constructor(
                 CutoutState.Running,
                 previews,
                 chosen = left?.chosen,
-                fx = left?.fx ?: sticker.fx,
+                fx = left?.fx ?: initialFx ?: sticker.fx,
             )
         )
         startCutout()
@@ -319,7 +332,7 @@ class EditorSession private constructor(
             step = savedStyleStep(
                 ready.source,
                 saved,
-                fx = leftStyles?.fx ?: sticker.fx,
+                fx = leftStyles?.fx ?: initialFx ?: sticker.fx,
                 chosen = leftStyles?.chosen,
             )
         )
@@ -342,16 +355,18 @@ class EditorSession private constructor(
     /**
      * Applies [Editor.Ready.saveAction] to [store], then calls [onSaved]. When the look can't be
      * written it calls [onFailed] and stays open, so the person can try again or pick another style.
+     * Does nothing while [entitlements] leave the picked effect locked.
      */
-    fun save(store: StickerStore, onSaved: () -> Unit, onFailed: () -> Unit) {
+    fun save(store: StickerStore, entitlements: FxEntitlements, onSaved: () -> Unit, onFailed: () -> Unit) {
         val ready = state as? Editor.Ready ?: return
         val styles = ready.step as? EditorStep.StyleStage ?: return
-        if (!ready.canSave) return
+        if (!ready.canSave(entitlements)) return
         cancel()
         updateStyles { it.copy(saving = true) }
         saveJob = scope.launch(Dispatchers.Main.immediate) {
-            val saved = when (val action = ready.saveAction) {
+            val saved = when (val action = ready.saveAction(entitlements)) {
                 SaveAction.None -> true
+                SaveAction.Locked -> false
                 SaveAction.ClearLook -> {
                     withContext(Dispatchers.IO) { store.clearLook(sticker) }
                     true
@@ -380,11 +395,12 @@ class EditorSession private constructor(
             }
             val saved = withContext(Dispatchers.IO) { sticker.look?.let { StickerStore.decode(it, maxPx = 1024) } }
             val step = if (saved != null) {
-                savedStyleStep(source, saved, sticker.fx)
+                savedStyleStep(source, saved, initialFx ?: sticker.fx)
             } else {
                 adjustStep(source, PhotoEdit())
             }
             state = Editor.Ready(sticker, source, saved, step)
+            if (initialFx != null && saved == null) proceedToStyles()
         }
     }
 
@@ -436,9 +452,17 @@ class EditorSession private constructor(
         oriented.getOrPut(orientation) { source.applyOrientation(orientation) }
 
     companion object {
-        /** Opens an editor on [sticker] and decodes it in [scope]. */
-        fun start(context: Context, scope: CoroutineScope, sticker: Sticker): EditorSession {
-            val session = EditorSession(sticker, context.applicationContext, scope)
+        /**
+         * Opens an editor on [sticker] and decodes it in [scope]. With [initialFx] it opens straight
+         * on the styles with that effect picked, instead of on the photo edit or the saved effect.
+         */
+        fun start(
+            context: Context,
+            scope: CoroutineScope,
+            sticker: Sticker,
+            initialFx: StickerFx? = null,
+        ): EditorSession {
+            val session = EditorSession(sticker, context.applicationContext, scope, initialFx)
             session.open()
             return session
         }
@@ -448,11 +472,20 @@ class EditorSession private constructor(
 /**
  * The full-screen editor for [session]. Saves or clears the look through [store], then calls [onDone].
  * Close and back do nothing during a save, so [onDone] never runs before the look is on disk.
- * Back on the styles returns to the photo edit.
+ * Back on the styles returns to the photo edit. Effects that [entitlements] leave locked play on the
+ * stage but can't be saved until [onUnlockFx] or [onUnlockPack] unlocks them.
  */
 @Composable
-fun EditorRoute(session: EditorSession, store: StickerStore, onDone: () -> Unit) {
+fun EditorRoute(
+    session: EditorSession,
+    store: StickerStore,
+    entitlements: FxEntitlements,
+    onUnlockFx: (StickerFx) -> Unit,
+    onUnlockPack: (FxPack) -> Unit,
+    onDone: () -> Unit,
+) {
     val context = LocalContext.current
+    var packSheet by remember { mutableStateOf<FxPack?>(null) }
     val close = {
         if ((session.state as? Editor.Ready)?.saving != true) {
             session.cancel()
@@ -519,17 +552,21 @@ fun EditorRoute(session: EditorSession, store: StickerStore, onDone: () -> Unit)
                     onClick = {
                         session.save(
                             store,
+                            entitlements,
                             onSaved = onDone,
                             onFailed = { Toast.makeText(context, R.string.save_failed, Toast.LENGTH_LONG).show() },
                         )
                     },
-                    enabled = state.canSave,
+                    enabled = state.canSave(entitlements),
                 ) { Text(stringResource(R.string.look_save)) }
             }
             StyleStage(
                 step,
                 sending = state.sending,
                 savedFx = state.sticker.fx,
+                entitlements = entitlements,
+                onUnlockFx = onUnlockFx,
+                onOpenPack = { packSheet = it },
                 onPick = session::pick,
                 onPickFx = session::pickFx,
                 onRetry = session::retry,
@@ -539,6 +576,23 @@ fun EditorRoute(session: EditorSession, store: StickerStore, onDone: () -> Unit)
                     close()
                 },
             )
+            packSheet?.let { pack ->
+                PackDetailSheet(
+                    pack = pack,
+                    entitlements = entitlements,
+                    preview = step.previews.getValue(step.activeStyle),
+                    onUnlockPack = {
+                        onUnlockPack(it)
+                        packSheet = null
+                    },
+                    onTryInEditor = {
+                        session.pickFx(it)
+                        packSheet = null
+                    },
+                    onDismiss = { packSheet = null },
+                    initialFx = step.fx.takeIf { it in pack.items } ?: pack.items.first(),
+                )
+            }
             return@Column
         }
 
@@ -664,6 +718,9 @@ private fun ColumnScope.StyleStage(
     step: EditorStep.StyleStage,
     sending: Style,
     savedFx: StickerFx,
+    entitlements: FxEntitlements,
+    onUnlockFx: (StickerFx) -> Unit,
+    onOpenPack: (FxPack) -> Unit,
     onPick: (Style) -> Unit,
     onPickFx: (StickerFx) -> Unit,
     onRetry: () -> Unit,
@@ -672,6 +729,7 @@ private fun ColumnScope.StyleStage(
 ) {
     val colors = MaterialTheme.colorScheme
     val activeBitmap = step.previews.getValue(step.activeStyle)
+    val fxLocked = !entitlements.isUnlocked(step.fx)
     Box(
         modifier = Modifier
             .weight(1f)
@@ -689,25 +747,34 @@ private fun ColumnScope.StyleStage(
                 contentScale = ContentScale.Fit,
             )
         } else {
-            val previewBg = colorResource(R.color.sb_crop_stage).toArgb()
-            AndroidView(
-                factory = { ctx ->
-                    FxPreviewView(ctx, previewBg).apply {
-                        setSticker(activeBitmap)
-                        setFx(step.fx)
-                    }
-                },
-                update = { view ->
-                    view.setSticker(activeBitmap)
-                    view.setFx(step.fx)
-                },
-                onRelease = { it.stopPreview() },
-                modifier = Modifier
+            LiveFx(
+                activeBitmap,
+                step.fx,
+                Modifier
                     .fillMaxSize()
                     .padding(18.dp)
                     .aspectRatio(1f)
                     .clip(RoundedCornerShape(18.dp)),
             )
+        }
+        if (fxLocked) {
+            Row(
+                Modifier
+                    .align(Alignment.TopStart)
+                    .padding(12.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.62f))
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(Icons.Rounded.Lock, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
+                Text(
+                    stringResource(R.string.editor_fx_previewing, stringResource(step.fx.labelRes)),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Color.White,
+                )
+            }
         }
         if (step.saving) {
             Surface(
@@ -781,6 +848,9 @@ private fun ColumnScope.StyleStage(
         }
     }
 
+    if (fxLocked) {
+        UnlockBar(step.fx, onUnlock = { onUnlockFx(step.fx) }, onOpenPack = onOpenPack)
+    }
     when (val cutout = step.cutout) {
         is CutoutState.Running -> PlaceholderTiles()
         is CutoutState.Idle, is CutoutState.Done -> Column(
@@ -789,6 +859,7 @@ private fun ColumnScope.StyleStage(
         ) {
             FxPickerRow(
                 selected = step.fx,
+                entitlements = entitlements,
                 enabled = !step.saving,
                 onPick = onPickFx,
             )
@@ -853,12 +924,54 @@ private fun ColumnScope.StyleStage(
     }
 }
 
+/** Offers the previewed, still locked [fx] on its own or, when it has one, with its pack. */
+@Composable
+private fun UnlockBar(fx: StickerFx, onUnlock: () -> Unit, onOpenPack: (FxPack) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val pack = FxCatalog.packFor(fx)
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(start = 16.dp, end = 16.dp, top = 12.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(colors.primaryContainer)
+            .padding(start = 14.dp, end = 10.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                stringResource(R.string.editor_fx_unlock, fxName(fx)),
+                style = MaterialTheme.typography.titleSmall,
+                color = colors.onPrimaryContainer,
+            )
+            Text(
+                if (pack == null) stringResource(R.string.editor_fx_free)
+                else stringResource(R.string.editor_fx_free_or_pack, stringResource(pack.titleRes)),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.onPrimaryContainer.copy(alpha = 0.8f),
+            )
+        }
+        val padding = PaddingValues(horizontal = 14.dp)
+        if (pack != null) {
+            Button(
+                onClick = { onOpenPack(pack) },
+                colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = colors.onTertiary),
+                contentPadding = padding,
+            ) { Text(stringResource(R.string.editor_fx_pack)) }
+        }
+        Button(onClick = onUnlock, contentPadding = padding) { Text(stringResource(R.string.editor_fx_get_free)) }
+    }
+}
+
 @Composable
 private fun FxPickerRow(
     selected: StickerFx,
+    entitlements: FxEntitlements,
     enabled: Boolean,
     onPick: (StickerFx) -> Unit,
 ) {
+    val colors = MaterialTheme.colorScheme
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -867,16 +980,28 @@ private fun FxPickerRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        StickerFx.entries.forEach { fx ->
-            val label = stringResource(fx.labelRes)
+        (listOf(StickerFx.None) + FxCatalog.products.map { it.fx }).forEach { fx ->
+            val locked = !entitlements.isUnlocked(fx)
             FilterChip(
                 selected = fx == selected,
                 onClick = { onPick(fx) },
                 enabled = enabled,
                 shape = CircleShape,
-                label = {
-                    Text(if (fx.badge.isEmpty()) label else "${fx.badge} $label")
+                leadingIcon = if (locked) {
+                    { Icon(Icons.Rounded.Lock, stringResource(R.string.editor_fx_locked), Modifier.size(14.dp)) }
+                } else {
+                    null
                 },
+                colors = if (locked) {
+                    FilterChipDefaults.filterChipColors(
+                        containerColor = colors.surfaceContainer,
+                        labelColor = colors.onSurfaceVariant,
+                        iconColor = colors.onSurfaceVariant,
+                    )
+                } else {
+                    FilterChipDefaults.filterChipColors()
+                },
+                label = { Text(fxName(fx)) },
             )
         }
     }

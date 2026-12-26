@@ -1,0 +1,78 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Screen -->
+    <string name="shop_title">Animation Shop</string>
+    <string name="shop_back">Back to library</string>
+    <string name="shop_beta_badge">BETA · FREE</string>
+    <string name="shop_preview_on">Preview on:</string>
+    <string name="shop_filter_all">All</string>
+    <string name="shop_filter_packs">Packs</string>
+    <string name="shop_filter_singles">Singles</string>
+    <string name="shop_filter_owned">Owned</string>
+    <string name="shop_packs">Packs</string>
+    <string name="shop_singles">Single Animations</string>
+
+    <!-- Badges and prices -->
+    <string name="shop_badge_new">NEW</string>
+    <string name="shop_badge_new_pack">NEW PACK</string>
+    <string name="shop_badge_bundle">BUNDLE</string>
+    <string name="shop_badge_owned">OWNED</string>
+    <string name="shop_badge_save">SAVE %1$d%%</string>
+    <string name="shop_free">Free</string>
+    <string name="shop_price_description">Free in beta, %1$s at launch</string>
+
+    <!-- Packs -->
+    <string name="shop_pack_arcade">Arcade Pack</string>
+    <string name="shop_pack_arcade_tagline">3 trippy shader effects</string>
+    <string name="shop_pack_mood">Mood Swings</string>
+    <string name="shop_pack_mood_tagline">Love &amp; Sad Rain duo</string>
+    <string name="shop_pack_progress">%1$s · %2$d/%3$d owned</string>
+    <string name="shop_get_pack">Get pack free</string>
+    <string name="shop_use_in_editor">Use in editor</string>
+    <string name="shop_unlock_pack">Unlock %1$s · Beta Free</string>
+    <string name="shop_pack_retail">%1$s if you buy each one</string>
+    <plurals name="shop_animation_count">
+        <item quantity="one">%d animation</item>
+        <item quantity="other">%d animations</item>
+    </plurals>
+
+    <!-- Singles -->
+    <string name="shop_in_pack">In %1$s</string>
+    <string name="shop_single">Single</string>
+    <string name="shop_included">Included</string>
+    <string name="shop_try_on_sticker">Try on sticker</string>
+    <string name="shop_use_on_sticker">Use on my sticker</string>
+    <string name="shop_try_in_editor">Try in editor</string>
+    <string name="shop_beta_note">Beta mode: instant $0 unlock, no account or card required.</string>
+    <string name="fx_hellfire_description">Flames climb the edges and throw off sparks.</string>
+    <string name="fx_kirakira_description">Bright glints twinkle around your sticker.</string>
+    <string name="fx_polychrome_description">Rainbow foil slides across it like a rare trading card.</string>
+    <string name="fx_glitch_description">Split colours and torn scanlines from a worn-out VHS tape.</string>
+    <string name="fx_acid_melt_description">Your sticker ripples and drips in neon colours.</string>
+    <string name="fx_love_crush_description">Hearts float up around a warm pink glow.</string>
+    <string name="fx_sad_rain_description">A small grey cloud follows your sticker and rains on it.</string>
+    <string name="fx_intensifies_description">A hard, fast shake for when words are not enough.</string>
+
+    <!-- Results -->
+    <string name="shop_unlocked">%1$s unlocked</string>
+    <string name="shop_no_sticker">Add a sticker first, then pick %1$s in the editor.</string>
+    <string name="shop_reset">Reset beta unlocks</string>
+    <string name="shop_reset_done">Beta unlocks reset</string>
+
+    <!-- Library entry points -->
+    <string name="shop_open">Shop</string>
+    <string name="shop_banner_new_drop">NEW DROP</string>
+    <string name="shop_banner_arcade_title">Arcade Pack is here</string>
+    <string name="shop_banner_arcade_body">Polychrome, Glitch, and Acid Melt. Free in beta.</string>
+    <string name="shop_banner_try">Try</string>
+    <string name="shop_banner_dismiss">Dismiss</string>
+
+    <!-- Locked animations in the editor -->
+    <string name="editor_fx_locked">Locked</string>
+    <string name="editor_fx_previewing">Previewing %1$s</string>
+    <string name="editor_fx_unlock">Unlock %1$s</string>
+    <string name="editor_fx_free">Free in beta</string>
+    <string name="editor_fx_free_or_pack">Free in beta · or in %1$s</string>
+    <string name="editor_fx_pack">Pack</string>
+    <string name="editor_fx_get_free">Get Free</string>
+</resources>
