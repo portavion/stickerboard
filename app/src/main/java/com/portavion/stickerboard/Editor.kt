@@ -589,7 +589,7 @@ fun EditorRoute(session: EditorSession, store: StickerStore, onDone: () -> Unit)
 }
 
 @Composable
-private fun TopBar(title: Int, navigation: @Composable () -> Unit, action: @Composable () -> Unit) {
+internal fun TopBar(title: Int, navigation: @Composable () -> Unit, action: @Composable () -> Unit) {
     Row(
         modifier = Modifier.fillMaxWidth().height(64.dp).padding(start = 4.dp, end = 16.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -895,7 +895,7 @@ private fun PlaceholderTiles() {
 }
 
 @Composable
-private fun FailureCard(title: Int, body: Int, actions: @Composable () -> Unit) {
+internal fun FailureCard(title: Int, body: Int, actions: @Composable () -> Unit) {
     val colors = MaterialTheme.colorScheme
     Surface(
         modifier = Modifier.fillMaxWidth().padding(16.dp),

@@ -121,6 +121,15 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+/** What covers the whole library screen. */
+sealed interface LibraryOverlay {
+    /** The editor for a sticker that can be edited. */
+    data class Editing(val session: EditorSession) : LibraryOverlay
+
+    /** The viewer for a GIF, which can't be edited. */
+    data class ViewingGif(val sticker: Sticker) : LibraryOverlay
+}
+
 /**
  * The library screen's state. [MainActivity] owns it so images shared in from other apps and
  * actions on the screen report through the same [snackbar].
@@ -162,8 +171,12 @@ class LibraryState(context: Context) {
     /** Stem of the sticker added last, marked NEW until the next touch. */
     var newest by mutableStateOf<String?>(null)
 
-    /** The open editor, or null while the grid shows. */
-    var session by mutableStateOf<EditorSession?>(null)
+    /** The open editor or GIF viewer, or null while the grid shows. */
+    var overlay by mutableStateOf<LibraryOverlay?>(null)
+
+    /** Whether an open editor needs the segmentation model in memory. */
+    val needsCutoutModel: Boolean
+        get() = (overlay as? LibraryOverlay.Editing)?.session?.state?.needsCutoutModel == true
 
     /** Whether the user tapped Done on the keyboard setup card. */
     var setupDone by mutableStateOf(prefs.getBoolean("setup_done", false))
@@ -254,11 +267,15 @@ class LibraryState(context: Context) {
         prefs.edit().putBoolean("hint_seen", true).apply()
     }
 
-    /** Opens the editor on [sticker] unless one is already open. */
+    /** Opens [sticker] in the editor, or in the viewer when it is a GIF, unless an [overlay] is already open. */
     fun open(scope: CoroutineScope, sticker: Sticker) {
-        if (session != null) return
+        if (overlay != null) return
+        if (!sticker.editable) {
+            overlay = LibraryOverlay.ViewingGif(sticker)
+            return
+        }
         if (!hintSeen) dismissHint()
-        session = EditorSession.start(app, scope, sticker)
+        overlay = LibraryOverlay.Editing(EditorSession.start(app, scope, sticker))
     }
 
     /**
@@ -398,13 +415,19 @@ fun LibraryScreen(state: LibraryState) {
         Unit
     }
 
-    val open = state.session
-    if (open != null) {
-        EditorRoute(open, state.store, onDone = {
-            state.session = null
-            state.refresh()
-        })
-        return
+    when (val open = state.overlay) {
+        is LibraryOverlay.Editing -> {
+            EditorRoute(open.session, state.store, onDone = {
+                state.overlay = null
+                state.refresh()
+            })
+            return
+        }
+        is LibraryOverlay.ViewingGif -> {
+            GifViewerRoute(open.sticker, onClose = { state.overlay = null })
+            return
+        }
+        null -> Unit
     }
 
     if (showPolicy) {
@@ -922,9 +945,7 @@ fun LibraryScreen(state: LibraryState) {
                                     when {
                                         selecting -> state.selected =
                                             if (isSelected) state.selected - sticker.stem else state.selected + sticker.stem
-                                        sticker.editable -> state.open(scope, sticker)
-                                        // GIFs can't be cut out; the GIF badge says why nothing opens.
-                                        else -> Unit
+                                        else -> state.open(scope, sticker)
                                     }
                                 },
                             ),
