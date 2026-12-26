@@ -106,14 +106,65 @@ class StickerDeliveryTest {
     }
 
     @Test
-    fun instagramPngOnlyTranscodesImportedWebpToPng() {
-        val plans = negotiateDelivery(
-            sourceFormat = ImageFormat.WEBP,
-            isAnimatedWebp = false,
-            acceptedMimeTypes = arrayOf("image/png", "image/jpeg", "image/gif"),
-            targetPackage = "com.instagram.android",
+    fun instagramDirectUsesTrimmedPngAndNeverSendsGif() {
+        val dmMimes = arrayOf("image/png", "image/jpeg", "image/gif")
+        for ((format, animated) in listOf(
+            ImageFormat.PNG to false,
+            ImageFormat.WEBP to false,
+            ImageFormat.WEBP to true,
+            ImageFormat.GIF to false,
+        )) {
+            val plans = negotiateDelivery(
+                sourceFormat = format,
+                isAnimatedWebp = animated,
+                acceptedMimeTypes = dmMimes,
+                targetPackage = "com.instagram.android",
+            )
+            assertEquals(
+                "$format animated=$animated",
+                listOf(DeliveryPlan(DeliveryVariant.TrimmedPng, MIME_PNG)),
+                plans,
+            )
+            assertTrue(plans.none { it.mime == MIME_GIF })
+        }
+    }
+
+    @Test
+    fun instagramStoriesPreserveTransparencyForStaticAndAnimateWithGif() {
+        val storyMimes = arrayOf("image/*")
+        assertEquals(
+            listOf(DeliveryPlan(DeliveryVariant.FitWebp512, MIME_WEBP)),
+            negotiateDelivery(ImageFormat.PNG, false, storyMimes, "com.instagram.android"),
         )
-        assertEquals(listOf(DeliveryPlan(DeliveryVariant.Png, MIME_PNG)), plans)
+        assertEquals(
+            listOf(DeliveryPlan(DeliveryVariant.FitWebp512, MIME_WEBP)),
+            negotiateDelivery(ImageFormat.WEBP, false, storyMimes, "com.instagram.android"),
+        )
+        assertEquals(
+            listOf(DeliveryPlan(DeliveryVariant.Original, MIME_GIF)),
+            negotiateDelivery(ImageFormat.GIF, false, storyMimes, "com.instagram.android"),
+        )
+        assertEquals(
+            listOf(DeliveryPlan(DeliveryVariant.AnimatedGif, MIME_GIF)),
+            negotiateDelivery(ImageFormat.WEBP, true, storyMimes, "com.instagram.android"),
+        )
+    }
+
+    @Test
+    fun genericPngGifAppStillReceivesGifAndPngUnaffectedByInstagramRules() {
+        val mimes = arrayOf("image/png", "image/jpeg", "image/gif")
+        assertEquals(
+            listOf(DeliveryPlan(DeliveryVariant.Original, MIME_GIF)),
+            negotiateDelivery(ImageFormat.GIF, false, mimes, "com.example.chat"),
+        )
+        assertEquals(
+            listOf(DeliveryPlan(DeliveryVariant.AnimatedGif, MIME_GIF)),
+            negotiateDelivery(ImageFormat.WEBP, true, mimes, "com.example.chat"),
+        )
+        assertEquals(
+            listOf(DeliveryPlan(DeliveryVariant.Png, MIME_PNG)),
+            negotiateDelivery(ImageFormat.WEBP, false, mimes, "com.example.chat"),
+        )
     }
 
     @Test
@@ -196,13 +247,13 @@ class StickerDeliveryTest {
             )
         }
 
-        val ig = negotiateDelivery(
+        val gifOnlyFallback = negotiateDelivery(
             sourceFormat = ImageFormat.WEBP,
             isAnimatedWebp = true,
             acceptedMimeTypes = arrayOf("image/png", "image/gif"),
-            targetPackage = "com.instagram.android",
+            targetPackage = "com.example.gifchat",
         )
-        assertEquals(listOf(DeliveryPlan(DeliveryVariant.AnimatedGif, MIME_GIF)), ig)
+        assertEquals(listOf(DeliveryPlan(DeliveryVariant.AnimatedGif, MIME_GIF)), gifOnlyFallback)
 
         val pngOnly = negotiateDelivery(
             sourceFormat = ImageFormat.WEBP,

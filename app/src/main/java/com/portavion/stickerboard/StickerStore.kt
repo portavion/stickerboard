@@ -368,7 +368,7 @@ class StickerStore(private val root: File, private val scratch: File) {
                     val bytes = compressWebpWithin(rendered, MAX_FIT_WEBP_BYTES) ?: return null
                     writeDelivery(dest) { it.write(bytes) }
                 }
-                DeliveryVariant.Png -> writeDelivery(dest) { out ->
+                DeliveryVariant.Png, DeliveryVariant.TrimmedPng -> writeDelivery(dest) { out ->
                     if (!rendered.compress(Bitmap.CompressFormat.PNG, 100, out)) throw IOException("compress")
                 }
                 DeliveryVariant.Original, DeliveryVariant.AnimatedGif -> sent.file

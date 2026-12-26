@@ -31,6 +31,12 @@ private val MESSENGER_PACKAGES = setOf("com.facebook.orca", "com.facebook.mlite"
 private val SIGNAL_PACKAGES = setOf("org.thoughtcrime.securesms", "org.thoughtcrime.securesms.staging")
 private val ANIMATED_GIF_PREFERRED_PACKAGES = SIGNAL_PACKAGES + MESSENGER_PACKAGES
 
+// Instagram Direct advertises image/png, image/jpeg, image/gif, rejects image/gif with a toast
+// while still returning commitContent=true, and flattens non-GIF images onto an opaque white
+// canvas. Instagram Stories advertises image/* and animates image/gif via a dedicated GIF path
+// while decoding animated WebP to a single still frame.
+private val INSTAGRAM_PACKAGES = setOf("com.instagram.android")
+
 /** Outbound image representation derived from a sticker's stored file. */
 enum class DeliveryVariant(val tag: String, val ext: String) {
     Original("orig", ""),
@@ -39,6 +45,7 @@ enum class DeliveryVariant(val tag: String, val ext: String) {
     StaticGif("sgif512", "gif"),
     FitWebp512("fit512", "webp"),
     AnimatedGif("anim448", "gif"),
+    TrimmedPng("trimpng", "png"),
     Png("png", "png"),
 }
 
@@ -68,8 +75,9 @@ data class FxDeliveryPlan(val kind: FxDeliveryKind, val mime: String)
 /**
  * Chooses ordered delivery candidates for a send-time [StickerFx] given the target editor's
  * [acceptedMimeTypes] and [targetPackage]. Routes WhatsApp to animated `.wasticker`, Signal,
- * Messenger, and GIF-only apps to animated GIF89a (so animations play inline with transparency),
- * and WebP-capable apps to animated WebP.
+ * Messenger, Instagram Stories, and GIF-only apps to animated GIF89a (so animations play inline
+ * with transparency), Instagram Direct to static PNG (Direct rejects keyboard GIFs while still
+ * returning true), and WebP-capable apps to animated WebP.
  */
 fun negotiateFxDelivery(
     acceptedMimeTypes: Array<out String>,
@@ -83,18 +91,21 @@ fun negotiateFxDelivery(
     fun accepts(mime: String) = hasExact(mime) || hasWildcard
 
     val isMessenger = targetPackage in MESSENGER_PACKAGES
-    val preferGif = targetPackage in ANIMATED_GIF_PREFERRED_PACKAGES
+    val isInstagram = targetPackage in INSTAGRAM_PACKAGES
+    val isInstagramStory = isInstagram && hasWildcard
+    val isInstagramDm = isInstagram && !hasWildcard
+    val preferGif = targetPackage in ANIMATED_GIF_PREFERRED_PACKAGES || isInstagramStory
     return buildList {
         if (hasExact(MIME_WASTICKER)) {
             add(FxDeliveryPlan(FxDeliveryKind.WhatsAppAnimatedWebp, MIME_WASTICKER))
         }
-        if (preferGif && accepts(MIME_GIF)) {
+        if (!isInstagramDm && preferGif && accepts(MIME_GIF)) {
             add(FxDeliveryPlan(FxDeliveryKind.AnimatedGif, MIME_GIF))
         }
-        if (!isMessenger && accepts(MIME_WEBP)) {
+        if (!isMessenger && !isInstagram && accepts(MIME_WEBP)) {
             add(FxDeliveryPlan(FxDeliveryKind.AnimatedWebp, MIME_WEBP))
         }
-        if (!preferGif && accepts(MIME_GIF)) {
+        if (!isInstagramDm && !preferGif && accepts(MIME_GIF)) {
             add(FxDeliveryPlan(FxDeliveryKind.AnimatedGif, MIME_GIF))
         }
         if (hasExact(MIME_PNG) || (isEmpty() && accepts(MIME_PNG))) {
@@ -166,20 +177,31 @@ fun negotiateDelivery(
     fun hasExact(mime: String) = accepted.any { it == mime }
     fun accepts(mime: String) = hasExact(mime) || hasWildcard
 
+    val isMessenger = targetPackage in MESSENGER_PACKAGES
+    val isInstagram = targetPackage in INSTAGRAM_PACKAGES
+    val isInstagramStory = isInstagram && hasWildcard
+    val isInstagramDm = isInstagram && !hasWildcard
+
     if (sourceFormat == ImageFormat.GIF) {
+        if (isInstagramDm) {
+            return if (accepts(MIME_PNG)) listOf(DeliveryPlan(DeliveryVariant.TrimmedPng, MIME_PNG)) else emptyList()
+        }
         return if (accepts(MIME_GIF)) listOf(DeliveryPlan(DeliveryVariant.Original, MIME_GIF)) else emptyList()
     }
 
     if (sourceFormat == ImageFormat.WEBP && isAnimatedWebp) {
-        val isMessenger = targetPackage in MESSENGER_PACKAGES
+        if (isInstagramDm) {
+            return if (accepts(MIME_PNG)) listOf(DeliveryPlan(DeliveryVariant.TrimmedPng, MIME_PNG)) else emptyList()
+        }
+        val preferGif = targetPackage in ANIMATED_GIF_PREFERRED_PACKAGES || isInstagramStory
         return buildList {
             if (hasExact(MIME_WASTICKER)) {
                 add(DeliveryPlan(DeliveryVariant.WhatsAppWebp, MIME_WASTICKER))
             }
-            if (targetPackage in ANIMATED_GIF_PREFERRED_PACKAGES && accepts(MIME_GIF)) {
+            if (preferGif && accepts(MIME_GIF)) {
                 add(DeliveryPlan(DeliveryVariant.AnimatedGif, MIME_GIF))
             }
-            if (!isMessenger && accepts(MIME_WEBP)) {
+            if (!isMessenger && !isInstagramStory && accepts(MIME_WEBP)) {
                 add(DeliveryPlan(DeliveryVariant.Original, MIME_WEBP))
             }
             if (isEmpty() && accepts(MIME_GIF)) {
@@ -191,16 +213,17 @@ fun negotiateDelivery(
     val plans = mutableListOf<DeliveryPlan>()
     when {
         hasExact(MIME_WASTICKER) -> plans += DeliveryPlan(DeliveryVariant.WhatsAppWebp, MIME_WASTICKER)
-        targetPackage in MESSENGER_PACKAGES && accepts(MIME_GIF) && accepts(MIME_WEBP) ->
+        isInstagramDm && accepts(MIME_PNG) -> plans += DeliveryPlan(DeliveryVariant.TrimmedPng, MIME_PNG)
+        isMessenger && accepts(MIME_GIF) && accepts(MIME_WEBP) ->
             plans += DeliveryPlan(DeliveryVariant.StaticGif, MIME_GIF, secondaryVariant = DeliveryVariant.SquareWebp512)
-        targetPackage in MESSENGER_PACKAGES && accepts(MIME_WEBP) ->
+        isMessenger && accepts(MIME_WEBP) ->
             plans += DeliveryPlan(DeliveryVariant.SquareWebp512, MIME_WEBP)
-        targetPackage in MESSENGER_PACKAGES && accepts(MIME_GIF) ->
+        isMessenger && accepts(MIME_GIF) ->
             plans += DeliveryPlan(DeliveryVariant.StaticGif, MIME_GIF)
         hasExact(MIME_WEBP) || hasWildcard -> plans += DeliveryPlan(DeliveryVariant.FitWebp512, MIME_WEBP)
     }
 
-    if (hasExact(MIME_PNG) || (plans.isEmpty() && accepts(MIME_PNG))) {
+    if (!isInstagramDm && (hasExact(MIME_PNG) || (plans.isEmpty() && accepts(MIME_PNG)))) {
         val pngVariant = if (sourceFormat == ImageFormat.PNG) DeliveryVariant.Original else DeliveryVariant.Png
         plans += DeliveryPlan(pngVariant, MIME_PNG)
     }
@@ -238,6 +261,51 @@ internal fun renderForVariant(source: Bitmap, variant: DeliveryVariant): Bitmap 
                 val dstH = (source.height * scale).roundToInt().coerceIn(1, STICKER_SIZE_PX)
                 Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888).also { out ->
                     Canvas(out).drawBitmap(source, null, Rect(0, 0, dstW, dstH), paint)
+                }
+            }
+        }
+        DeliveryVariant.TrimmedPng -> {
+            val w = source.width
+            val h = source.height
+            val pixels = IntArray(w * h)
+            source.getPixels(pixels, 0, w, 0, 0, w, h)
+            var minX = w
+            var minY = h
+            var maxX = -1
+            var maxY = -1
+            for (y in 0 until h) {
+                val row = y * w
+                for (x in 0 until w) {
+                    if ((pixels[row + x] ushr 24) > 0) {
+                        if (x < minX) minX = x
+                        if (x > maxX) maxX = x
+                        if (y < minY) minY = y
+                        if (y > maxY) maxY = y
+                    }
+                }
+            }
+            val srcRect = if (maxX >= minX) {
+                val pad = (maxOf(maxX - minX + 1, maxY - minY + 1) * 0.04f).roundToInt().coerceIn(8, 24)
+                Rect(
+                    (minX - pad).coerceAtLeast(0),
+                    (minY - pad).coerceAtLeast(0),
+                    (maxX + 1 + pad).coerceAtMost(w),
+                    (maxY + 1 + pad).coerceAtMost(h),
+                )
+            } else {
+                Rect(0, 0, w, h)
+            }
+            val cropW = srcRect.width()
+            val cropH = srcRect.height()
+            val longest = maxOf(cropW, cropH)
+            if (cropW == w && cropH == h && longest <= STICKER_SIZE_PX) {
+                source
+            } else {
+                val scale = if (longest <= STICKER_SIZE_PX) 1f else STICKER_SIZE_PX.toFloat() / longest
+                val dstW = (cropW * scale).roundToInt().coerceIn(1, STICKER_SIZE_PX)
+                val dstH = (cropH * scale).roundToInt().coerceIn(1, STICKER_SIZE_PX)
+                Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888).also { out ->
+                    Canvas(out).drawBitmap(source, srcRect, Rect(0, 0, dstW, dstH), paint)
                 }
             }
         }
