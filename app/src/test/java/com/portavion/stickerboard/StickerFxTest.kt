@@ -88,11 +88,17 @@ class StickerFxTest {
         )
         assertEquals(FxDeliveryPlan(FxDeliveryKind.AnimatedWebp, MIME_WEBP), tg.first())
 
-        val ig = negotiateFxDelivery(
-            acceptedMimeTypes = arrayOf("image/png", "image/jpeg"),
+        val igDm = negotiateFxDelivery(
+            acceptedMimeTypes = arrayOf("image/png", "image/jpeg", "image/gif"),
             targetPackage = "com.instagram.android",
         )
-        assertEquals(listOf(FxDeliveryPlan(FxDeliveryKind.StaticPng, MIME_PNG)), ig)
+        assertEquals(listOf(FxDeliveryPlan(FxDeliveryKind.StaticPng, MIME_PNG)), igDm)
+
+        val igStory = negotiateFxDelivery(
+            acceptedMimeTypes = arrayOf("image/*"),
+            targetPackage = "com.instagram.android",
+        )
+        assertEquals(listOf(FxDeliveryPlan(FxDeliveryKind.AnimatedGif, MIME_GIF)), igStory)
     }
 
     @Test

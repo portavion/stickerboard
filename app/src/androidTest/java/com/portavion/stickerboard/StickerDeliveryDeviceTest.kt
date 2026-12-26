@@ -107,11 +107,22 @@ class StickerDeliveryDeviceTest {
             assertEquals(255, Color.alpha(fitBitmap.getPixel(256, 114)))
             fitBitmap.recycle()
 
+            val trimFile = store.prepareDelivery(imported, DeliveryVariant.TrimmedPng)!!
+            assertEquals("png", trimFile.extension)
+            assertEquals(MIME_PNG, context.contentResolver.getType(store.contentUri(context, trimFile)))
+            val trimBitmap = BitmapFactory.decodeFile(trimFile.path)!!
+            assertEquals(512, trimBitmap.width)
+            assertEquals(251, trimBitmap.height)
+            assertEquals(0, Color.alpha(trimBitmap.getPixel(1, 1)))
+            assertEquals(255, Color.alpha(trimBitmap.getPixel(256, 125)))
+            trimBitmap.recycle()
+
             store.delete(imported)
             assertFalse(waFile.exists())
             assertFalse(sqFile.exists())
             assertFalse(gifFile.exists())
             assertFalse(fitFile.exists())
+            assertFalse(trimFile.exists())
         } finally {
             store.delete(imported)
         }
@@ -124,6 +135,30 @@ class StickerDeliveryDeviceTest {
         assertEquals(200, rendered.width)
         assertEquals(120, rendered.height)
         small.recycle()
+    }
+
+    @Test
+    fun trimmedPngCropsTransparentMarginWithoutUpscaling() {
+        val padded = Bitmap.createBitmap(512, 512, Bitmap.Config.ARGB_8888)
+        for (y in 106 until 406) {
+            for (x in 156 until 356) {
+                padded.setPixel(x, y, Color.argb(255, 220, 40, 80))
+            }
+        }
+        val trimmed = renderForVariant(padded, DeliveryVariant.TrimmedPng)
+        assertEquals(224, trimmed.width)
+        assertEquals(324, trimmed.height)
+        assertEquals(0, Color.alpha(trimmed.getPixel(0, 0)))
+        assertEquals(255, Color.alpha(trimmed.getPixel(112, 162)))
+        trimmed.recycle()
+        padded.recycle()
+
+        val opaque = Bitmap.createBitmap(200, 120, Bitmap.Config.ARGB_8888)
+        opaque.eraseColor(Color.RED)
+        val unchanged = renderForVariant(opaque, DeliveryVariant.TrimmedPng)
+        assertEquals(200, unchanged.width)
+        assertEquals(120, unchanged.height)
+        opaque.recycle()
     }
 
     @Test
