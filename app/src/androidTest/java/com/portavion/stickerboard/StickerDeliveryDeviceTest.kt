@@ -192,7 +192,7 @@ class StickerDeliveryDeviceTest {
             assertEquals(560, decoded.width)
             decoded.recycle()
 
-            for (fx in listOf(StickerFx.Hellfire, StickerFx.Polychrome, StickerFx.Kirakira)) {
+            for (fx in listOf(StickerFx.Hellfire, StickerFx.Polychrome, StickerFx.Kirakira, StickerFx.SadRain)) {
                 val waFile = store.prepareFxDelivery(imported, fx, FxDeliveryKind.WhatsAppAnimatedWebp, baker)
                 assertNotNull("WhatsApp WebP bake failed for ${fx.id}", waFile)
                 waFile!!

@@ -126,6 +126,19 @@ enum class StickerFx(
         padMaxW = 0.88f,
         padMaxH = 0.88f,
         padTopBias = 0.50f,
+    ),
+    SadRain(
+        id = "sad_rain",
+        labelRes = R.string.fx_sad_rain,
+        badge = "\uD83C\uDF27\uFE0F",
+        colorA = 0x7BA4DB,
+        colorB = 0x2F3B58,
+        frameCount = 28,
+        loopMs = 1400,
+        needsSdf = true,
+        padMaxW = 0.72f,
+        padMaxH = 0.63f,
+        padTopBias = 0.79f,
     );
 
     /** Per-frame duration in milliseconds for animated WebP encoding. */
@@ -153,6 +166,7 @@ enum class StickerFx(
         Glitch -> SHADER_GLITCH_VHS
         AcidMelt -> SHADER_ACID_MELT
         Intensifies -> SHADER_INTENSIFIES
+        SadRain -> SHADER_SAD_RAIN
     }
 
     companion object {
@@ -643,5 +657,217 @@ void main() {
   vec3 rgb = acc.a > 1e-4 ? acc.rgb / acc.a : vec3(0.0);
 
   fragColor = vec4(rgb, acc.a);
+}
+"""
+
+private const val SHADER_SAD_RAIN = """
+float smin(float a, float b, float k) {
+  float h = clamp(0.5 + 0.5 * (b - a) / max(k, 1e-4), 0.0, 1.0);
+  return mix(b, a, h) - k * h * (1.0 - h);
+}
+
+float sdCloud(vec2 p, float tau) {
+  p.y -= sin(tau) * 0.007;
+  float d = length((p - vec2(0.50, 0.192)) * vec2(0.68, 1.38)) - 0.086;
+  d = smin(d, length(p - vec2(0.32, 0.196 + sin(tau + 1.1) * 0.004)) - 0.066, 0.040);
+  d = smin(d, length(p - vec2(0.68, 0.193 + sin(tau + 2.4) * 0.004)) - 0.065, 0.040);
+  d = smin(d, length(p - vec2(0.41, 0.148 + sin(tau + 0.6) * 0.005)) - 0.076, 0.038);
+  d = smin(d, length(p - vec2(0.56, 0.136 + sin(tau + 3.2) * 0.005)) - 0.084, 0.040);
+  d = smin(d, length(p - vec2(0.66, 0.162 + sin(tau + 4.5) * 0.004)) - 0.055, 0.034);
+  d = smin(d, length(p - vec2(0.27, 0.176 + sin(tau + 5.1) * 0.004)) - 0.043, 0.030);
+  return d;
+}
+
+float rainStreak(vec2 uv, vec2 head, float len, float halfW, float slant) {
+  vec2 d = uv - head;
+  vec2 dir = normalize(vec2(slant, 1.0));
+  vec2 perp = vec2(-dir.y, dir.x);
+  float along = dot(d, dir);
+  float across = abs(dot(d, perp));
+  if (along > 0.010 || along < -len) return 0.0;
+  float t = clamp(-along / max(len, 1e-4), 0.0, 1.0);
+  float width = halfW * mix(1.20, 0.16, pow(t, 0.72));
+  float headCap = smoothstep(halfW * 1.4, 0.0, along);
+  float body = smoothstep(width, width * 0.18, across) * (1.0 - smoothstep(0.56, 1.0, t));
+  return body * headCap;
+}
+
+float findTopHitY(float xStart, float yStart, float slant) {
+  float y = yStart;
+  for (int s = 0; s < 7; s++) {
+    float x = xStart + (y - yStart) * slant;
+    float dPx = sampleSdf(vec2(x, y)).r * R_OUT;
+    if (dPx < 2.2) return y;
+    y += max((dPx / 512.0) * 0.85, 0.014);
+    if (y > 0.90) return 1.05;
+  }
+  return 1.05;
+}
+
+vec2 splashBurst(vec2 uv, vec2 hitP, float st, float seed, float sc) {
+  float fade = smoothstep(0.0, 0.10, st) * (1.0 - smoothstep(0.52, 1.0, st));
+  if (fade < 0.005) return vec2(0.0);
+  float rim = 0.0;
+  float core = 0.0;
+
+  float popEnv = 1.0 - smoothstep(0.0, 0.45, st);
+  if (popEnv > 0.01) {
+    vec2 dp = (uv - (hitP + vec2(0.0, -0.002))) / vec2(mix(0.005, 0.020, st) * sc, 0.0055 * sc);
+    float ring = smoothstep(0.55, 0.10, abs(length(dp) - 0.78)) * popEnv;
+    rim = max(rim, ring * 0.85);
+    core = max(core, ring * 0.75);
+  }
+
+  for (int k = 0; k < 3; k++) {
+    float fk = float(k);
+    float sA = hash11(seed * 37.1 + fk * 19.3);
+    float sB = hash11(seed * 61.7 + fk * 41.9);
+    float dir = k == 0 ? -1.0 : (k == 1 ? 1.0 : (sA > 0.5 ? 0.35 : -0.35));
+    float vx = dir * mix(0.016, 0.032, sA) * sc;
+    float vy = mix(0.032, 0.056, sB) * sc;
+    vec2 bp = hitP + vec2(vx * st, -vy * st + 0.062 * sc * st * st);
+    float r = mix(0.0046, 0.0020, st) * sc * (k == 2 ? 0.78 : 1.0);
+    float d = length(uv - bp);
+    rim = max(rim, smoothstep(r * 1.65, r * 0.55, d) * fade);
+    core = max(core, smoothstep(r * 0.95, r * 0.20, d) * fade);
+  }
+  return vec2(rim, core);
+}
+
+void main() {
+  vec2 uv = vUv;
+  float tau = uLoopT * TAU;
+
+  float sigh = sin(tau) * 0.005 * uIntensity;
+  vec2 subjUv = uv - vec2(0.0, sigh);
+  vec4 base = sampleSticker(subjUv);
+  vec4 sdf = sampleSdf(subjUv);
+  float dOutPx = sdf.r * R_OUT;
+  float dInPx = sdf.g * R_IN;
+
+  vec2 eps = vec2(0.0045, 0.0);
+  float gx = sampleSdf(subjUv + eps.xy).r - sampleSdf(subjUv - eps.xy).r;
+  float gy = sampleSdf(subjUv + eps.yx).r - sampleSdf(subjUv - eps.yx).r;
+  vec2 grad = normalize(vec2(gx, gy) + vec2(0.0, -1e-4));
+  float topFacing = smoothstep(-0.20, -0.78, grad.y);
+
+  if (base.a > 0.001) {
+    float luma = dot(base.rgb, vec3(0.299, 0.587, 0.114));
+    float bwVal = mix(luma, smoothstep(0.03, 0.97, luma), 0.56);
+    vec3 bwCol = vec3(bwVal) * mix(vec3(0.94, 0.96, 1.01), vec3(1.0), smoothstep(0.15, 0.85, bwVal));
+    bwCol = mix(base.rgb, bwCol, clamp(0.96 * uIntensity, 0.0, 1.0));
+    float underShadow = smoothstep(0.52, 0.24, uv.y) * smoothstep(0.18, 0.36, uv.x) * (1.0 - smoothstep(0.64, 0.82, uv.x));
+    bwCol *= 1.0 - underShadow * 0.15 * uIntensity;
+    float wetRim = smoothstep(10.0, 0.0, dInPx) * topFacing * 0.28 * uIntensity;
+    bwCol += mix(uColorA, vec3(0.96, 0.98, 1.0), 0.75) * wetRim;
+    base.rgb = clamp(bwCol, 0.0, 1.15);
+  }
+
+  float colMask = smoothstep(0.18, 0.28, uv.x) * (1.0 - smoothstep(0.72, 0.82, uv.x));
+  float vertMask = smoothstep(0.19, 0.25, uv.y) * (1.0 - smoothstep(0.84, 0.96, uv.y));
+  float curtainMask = colMask * vertMask;
+
+  float mistNoise = loopFbm(uv * vec2(7.0, 4.5), vec2(0.35, -3.4), uLoopT);
+  float backMist = curtainMask * (0.11 + 0.12 * mistNoise) * uIntensity;
+  float backRain = 0.0;
+  float slant = -0.06;
+  if (curtainMask > 0.01) {
+    for (int i = 0; i < 10; i++) {
+      float fi = float(i);
+      float s1 = hash11(fi * 19.7 + 4.2);
+      float s2 = hash11(fi * 43.1 + 1.8);
+      float s3 = hash11(fi * 71.3 + 9.1);
+      float ph = fract(uLoopT * 2.0 + s1);
+      float yHead = mix(0.21, 0.95, ph);
+      float xHead = mix(0.24, 0.76, s2) + (yHead - 0.21) * slant;
+      backRain += rainStreak(uv, vec2(xHead, yHead), mix(0.055, 0.095, s3) * uScale, 0.0022 * uScale, slant) * (0.55 + 0.4 * s3);
+    }
+  }
+  vec3 backCol = mix(uColorB, uColorA, 0.55);
+  vec4 behind = vec4(mix(backCol, vec3(0.85, 0.93, 1.0), clamp(backRain * 0.65, 0.0, 1.0)), clamp((backMist + backRain * 0.42) * uIntensity, 0.0, 0.82));
+  float sadAura = exp(-dOutPx / (26.0 * uScale)) * 0.18 * uIntensity;
+  behind = over(behind, vec4(uColorB * 1.15, sadAura));
+  vec4 composed = over(base, behind);
+
+  float dropRim = 0.0;
+  float dropCore = 0.0;
+  float splashRim = 0.0;
+  float splashCore = 0.0;
+  float yStart = 0.21;
+  float yEnd = 0.96;
+  float span = yEnd - yStart;
+
+  if (uv.x > 0.14 && uv.x < 0.86 && uv.y > 0.18 && uv.y < 0.97) {
+    for (int i = 0; i < 16; i++) {
+      float fi = float(i);
+      float s1 = hash11(fi * 23.3 + 11.7);
+      float s2 = hash11(fi * 51.9 + 3.4);
+      float s3 = hash11(fi * 83.1 + 6.8);
+      float xStart = mix(0.24, 0.76, s2);
+      float xAtUv = xStart + (uv.y - yStart) * slant;
+      if (abs(uv.x - xAtUv) > 0.068 * uScale) continue;
+
+      float ph = fract(uLoopT * 2.0 + s1);
+      float yHead = yStart + ph * span;
+      float len = mix(0.052, 0.090, s3) * uScale;
+
+      bool isFrontPass = mod(fi, 4.0) < 0.5;
+      float hitY = isFrontPass ? 1.05 : findTopHitY(xStart, yStart, slant);
+
+      if (yHead < hitY + len * 0.35 && uv.y <= hitY + 0.005) {
+        float xHead = xStart + (yHead - yStart) * slant;
+        float fade = smoothstep(0.0, 0.07, ph) * (1.0 - smoothstep(0.86, 1.0, ph));
+        float r = rainStreak(uv, vec2(xHead, yHead), len, 0.0050 * uScale, slant) * fade;
+        float c = rainStreak(uv, vec2(xHead, yHead), len * 0.92, 0.0022 * uScale, slant) * fade;
+        dropRim = max(dropRim, r);
+        dropCore = max(dropCore, c);
+      }
+
+      if (!isFrontPass && hitY < 0.88) {
+        float hitPh = clamp((hitY - yStart) / span, 0.0, 0.99);
+        float sinceHit = fract(ph - hitPh);
+        if (sinceHit < 0.28) {
+          vec2 hitP = vec2(xStart + (hitY - yStart) * slant, hitY - sigh);
+          vec2 sb = splashBurst(uv, hitP, sinceHit / 0.28, fi + 3.7, uScale);
+          splashRim = max(splashRim, sb.x);
+          splashCore = max(splashCore, sb.y);
+        }
+      }
+    }
+  }
+
+  vec3 streakCol = mix(mix(uColorB * 0.92, uColorA, 0.60), vec3(0.95, 0.99, 1.0), clamp(max(dropCore, splashCore) * 1.12, 0.0, 1.0));
+  float rainA = clamp((dropRim * 0.62 + dropCore * 0.84) * curtainMask * uIntensity, 0.0, 0.95);
+  float splashA = clamp((splashRim * 0.55 + splashCore * 0.88) * uIntensity, 0.0, 0.95);
+  composed = over(vec4(streakCol, max(rainA, splashA)), composed);
+
+  float cTurb = loopFbm(uv * vec2(10.5, 13.5), vec2(0.55, 0.10), uLoopT);
+  float dCloud = sdCloud(uv, tau) + (cTurb - 0.5) * 0.013 * uScale;
+
+  float dCloudBelow = sdCloud(uv - vec2(0.0, 0.020), tau);
+  float cloudShadow = smoothstep(0.042, -0.014, dCloudBelow) * smoothstep(0.16, 0.24, uv.y) * 0.30;
+  composed = over(vec4(uColorB * 0.35, cloudShadow * uIntensity), composed);
+
+  if (dCloud < 0.028) {
+    float cloudA = smoothstep(0.009, -0.009, dCloud);
+    float cloudSoftEdge = smoothstep(0.022, -0.006, dCloud) * 0.25;
+    float heightT = clamp((uv.y - 0.075) / 0.165, 0.0, 1.0);
+    float billow = loopFbm(uv * vec2(14.0, 16.0) + vec2(0.0, 2.0), vec2(0.45, 0.0), uLoopT);
+
+    vec3 cTop = mix(uColorA, vec3(0.92, 0.96, 1.0), 0.54);
+    vec3 cMid = mix(uColorB, uColorA, 0.45);
+    vec3 cBelly = uColorB * 0.56;
+
+    float lit = clamp((1.0 - heightT) * 0.78 + (billow - 0.42) * 0.52 + (0.52 - uv.x) * 0.35, 0.0, 1.0);
+    vec3 cCol = mix(cBelly, cMid, smoothstep(0.12, 0.56, lit));
+    cCol = mix(cCol, cTop, smoothstep(0.54, 0.94, lit));
+    float rim = smoothstep(-0.026, 0.004, dCloud) * (1.0 - heightT) * 0.42;
+    cCol += vec3(0.88, 0.94, 1.0) * rim;
+
+    float finalCloudA = clamp(max(cloudA, cloudSoftEdge) * min(1.0, 0.94 + 0.06 * uIntensity), 0.0, 1.0);
+    composed = over(vec4(clamp(cCol, 0.0, 1.25), finalCloudA), composed);
+  }
+
+  fragColor = composed;
 }
 """

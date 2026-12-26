@@ -14,9 +14,9 @@ class StickerFxTest {
     @get:Rule val tmp = TemporaryFolder()
 
     @Test
-    fun launchRosterContainsSevenDistinctEffectsWithValidShaders() {
+    fun launchRosterContainsEightDistinctEffectsWithValidShaders() {
         val fxList = StickerFx.effects
-        assertEquals(7, fxList.size)
+        assertEquals(8, fxList.size)
         assertEquals(fxList.size, fxList.map { it.id }.toSet().size)
         for (fx in fxList) {
             assertEquals(fx, StickerFx.fromId(fx.id))
@@ -32,6 +32,8 @@ class StickerFxTest {
         }
         assertTrue(StickerFx.Polychrome.padMaxW > StickerFx.Hellfire.padMaxW)
         assertTrue(StickerFx.Intensifies.padMaxH > StickerFx.Hellfire.padMaxH)
+        assertTrue(StickerFx.SadRain.needsSdf)
+        assertTrue(StickerFx.SadRain.padTopBias > 0.7f)
         assertEquals(StickerFx.None, StickerFx.fromId("unknown_id"))
     }
 

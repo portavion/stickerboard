@@ -21,6 +21,7 @@
     <string name="fx_glitch">Glitch</string>
     <string name="fx_acid_melt">Acid Melt</string>
     <string name="fx_intensifies">Shake</string>
+    <string name="fx_sad_rain">Sad Rain</string>
     <string name="editor_rotate_left">Rotate left</string>
     <string name="editor_rotate_right">Rotate right</string>
     <string name="editor_flip">Flip</string>
