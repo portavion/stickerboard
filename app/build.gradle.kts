@@ -98,8 +98,13 @@ android {
 
     testOptions {
         unitTests.all {
+            it.inputs.file("src/main/AndroidManifest.xml").withPathSensitivity(PathSensitivity.RELATIVE)
             if (project.hasProperty("privacy.write")) {
                 it.systemProperty("privacy.write", "1")
+                it.doNotTrackState("Regenerates privacy files outside the build directory")
+            } else {
+                it.inputs.files("../docs/privacy/index.html", "../docs/privacy/play-data-safety.md")
+                    .withPathSensitivity(PathSensitivity.RELATIVE)
             }
         }
     }
