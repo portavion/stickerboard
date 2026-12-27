@@ -198,16 +198,15 @@ internal fun refineMatte(
 
     val iSub = if (width == sw && height == sh) luma else downsampleBilinear(luma, width, height, sw, sh)
     val pSub = FloatArray(sn) { i -> mask[i].coerceIn(0f, 1f) }
-    val guided = fastGuidedFilterFromSub(luma, iSub, pSub, width, height, sw, sh, radiusSub = 3, eps = 2e-4f)
+    val alpha = fastGuidedFilterFromSub(luma, iSub, pSub, width, height, sw, sh, radiusSub = 3, eps = 2e-4f)
     val upMask = if (width == sw && height == sh) pSub else upsampleBilinear(pSub, sw, sh, width, height)
 
-    val alpha = FloatArray(n)
     val lo = 0.14f
     val invSpan = 1f / (0.80f - lo)
     var hasSubject = false
     for (i in 0 until n) {
         val m = upMask[i]
-        val blended = if (m > 0.02f && m < 0.98f) 0.7f * guided[i] + 0.3f * m else m
+        val blended = if (m > 0.02f && m < 0.98f) 0.7f * alpha[i] + 0.3f * m else m
         val a = ((blended - lo) * invSpan).coerceIn(0f, 1f)
         val clean = if (a < 0.04f) 0f else a
         alpha[i] = clean
@@ -259,10 +258,11 @@ internal fun refineMatte(
             fgB[di] = sbAcc * 0.25f
         }
     }
-    val wSum = boxFilter(fgW, dsw, dsh, radius = 2)
-    val rSum = boxFilter(fgR, dsw, dsh, radius = 2)
-    val gSum = boxFilter(fgG, dsw, dsh, radius = 2)
-    val bSum = boxFilter(fgB, dsw, dsh, radius = 2)
+    val scratch = FloatArray(dsn)
+    boxFilter(fgW, dsw, dsh, 2, scratch)
+    boxFilter(fgR, dsw, dsh, 2, scratch)
+    boxFilter(fgG, dsw, dsh, 2, scratch)
+    boxFilter(fgB, dsw, dsh, 2, scratch)
 
     val out = IntArray(n)
     var anyVisible = false
@@ -281,7 +281,7 @@ internal fun refineMatte(
                 continue
             }
             val si = sRow + (x / 2).coerceAtMost(dsw - 1)
-            val ws = wSum[si]
+            val ws = fgW[si]
             if (ws <= 0.05f) {
                 out[i] = (aByte shl 24) or (p and 0x00FFFFFF)
                 continue
@@ -292,9 +292,9 @@ internal fun refineMatte(
             val sr = (p ushr 16) and 0xFF
             val sg = (p ushr 8) and 0xFF
             val sb = p and 0xFF
-            val nr = (sr * keep + rSum[si] * invW * blend + 0.5f).toInt().coerceIn(0, 255)
-            val ng = (sg * keep + gSum[si] * invW * blend + 0.5f).toInt().coerceIn(0, 255)
-            val nb = (sb * keep + bSum[si] * invW * blend + 0.5f).toInt().coerceIn(0, 255)
+            val nr = (sr * keep + fgR[si] * invW * blend + 0.5f).toInt().coerceIn(0, 255)
+            val ng = (sg * keep + fgG[si] * invW * blend + 0.5f).toInt().coerceIn(0, 255)
+            val nb = (sb * keep + fgB[si] * invW * blend + 0.5f).toInt().coerceIn(0, 255)
             out[i] = (aByte shl 24) or (nr shl 16) or (ng shl 8) or nb
         }
     }
@@ -317,28 +317,32 @@ private fun fastGuidedFilterFromSub(
     eps: Float,
 ): FloatArray {
     val sn = sw * sh
-    val ip = FloatArray(sn) { idx -> iSub[idx] * pSub[idx] }
-    val ii = FloatArray(sn) { idx -> iSub[idx] * iSub[idx] }
-    val meanI = boxFilter(iSub, sw, sh, radiusSub)
-    val meanP = boxFilter(pSub, sw, sh, radiusSub)
-    val meanIp = boxFilter(ip, sw, sh, radiusSub)
-    val meanIi = boxFilter(ii, sw, sh, radiusSub)
-    val a = FloatArray(sn)
-    val b = FloatArray(sn)
+    val scratch = FloatArray(sn)
+    val meanI = FloatArray(sn)
+    val meanP = FloatArray(sn)
+    boxFilter(iSub, sw, sh, radiusSub, scratch, meanI)
+    boxFilter(pSub, sw, sh, radiusSub, scratch, meanP)
+    val a = FloatArray(sn) { idx -> iSub[idx] * pSub[idx] }
+    val b = FloatArray(sn) { idx -> iSub[idx] * iSub[idx] }
+    boxFilter(a, sw, sh, radiusSub, scratch)
+    boxFilter(b, sw, sh, radiusSub, scratch)
     for (idx in 0 until sn) {
         val mi = meanI[idx]
         val mp = meanP[idx]
-        val cov = meanIp[idx] - mi * mp
-        val varI = (meanIi[idx] - mi * mi).coerceAtLeast(0f)
+        val cov = a[idx] - mi * mp
+        val varI = (b[idx] - mi * mi).coerceAtLeast(0f)
         val ai = cov / (varI + eps)
         a[idx] = ai
         b[idx] = mp - ai * mi
     }
-    val meanA = boxFilter(a, sw, sh, radiusSub)
-    val meanB = boxFilter(b, sw, sh, radiusSub)
-    val upA = if (w == sw && h == sh) meanA else upsampleBilinear(meanA, sw, sh, w, h)
-    val upB = if (w == sw && h == sh) meanB else upsampleBilinear(meanB, sw, sh, w, h)
-    return FloatArray(w * h) { idx -> (upA[idx] * guide[idx] + upB[idx]).coerceIn(0f, 1f) }
+    boxFilter(a, sw, sh, radiusSub, scratch)
+    boxFilter(b, sw, sh, radiusSub, scratch)
+    val result = if (w == sw && h == sh) a else upsampleBilinear(a, sw, sh, w, h)
+    val upB = if (w == sw && h == sh) b else upsampleBilinear(b, sw, sh, w, h)
+    for (idx in result.indices) {
+        result[idx] = (result[idx] * guide[idx] + upB[idx]).coerceIn(0f, 1f)
+    }
+    return result
 }
 
 private fun upsampleBilinear(src: FloatArray, sw: Int, sh: Int, dw: Int, dh: Int): FloatArray {
@@ -376,8 +380,14 @@ private fun upsampleBilinear(src: FloatArray, sw: Int, sh: Int, dw: Int, dh: Int
     return dst
 }
 
-private fun boxFilter(src: FloatArray, w: Int, h: Int, radius: Int): FloatArray {
-    val tmp = FloatArray(w * h)
+private fun boxFilter(
+    src: FloatArray,
+    w: Int,
+    h: Int,
+    radius: Int,
+    tmp: FloatArray,
+    dst: FloatArray = src,
+) {
     val inv = 1f / (2 * radius + 1)
     for (y in 0 until h) {
         val row = y * w
@@ -393,7 +403,6 @@ private fun boxFilter(src: FloatArray, w: Int, h: Int, radius: Int): FloatArray 
             tmp[row + x] = sum * inv
         }
     }
-    val dst = FloatArray(w * h)
     val colSum = FloatArray(w)
     for (x in 0 until w) {
         colSum[x] = tmp[x] * (radius + 1)
@@ -417,5 +426,4 @@ private fun boxFilter(src: FloatArray, w: Int, h: Int, radius: Int): FloatArray 
             dst[dstRow + x] = s * inv
         }
     }
-    return dst
 }
