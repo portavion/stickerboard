@@ -6,14 +6,19 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 count="${1:-48}"
+if [[ ! $count =~ ^[1-9][0-9]*$ ]]; then
+  echo "Expected a positive photo count per set" >&2
+  exit 1
+fi
 photos="$root/build/cutout-bench/photos-$count"
 results="$root/build/cutout-bench/results"
 device=/data/local/tmp/cutout-bench
 app=com.portavion.stickerboard.bench
 
-if [[ ! -d $photos ]]; then
+if [[ ! -d $photos || $(find "$photos" -name 'v_*.jpg' | wc -l) -ne $count ]]; then
   rm -rf "$photos.part"
   uv run "$root/scripts/cutout/photos.py" "$photos.part" "$count"
+  rm -rf "$photos"
   mv "$photos.part" "$photos"
 fi
 "$root/gradlew" -p "$root" -q -Pbench :app:assembleDebug :app:assembleDebugAndroidTest

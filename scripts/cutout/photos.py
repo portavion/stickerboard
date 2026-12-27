@@ -90,7 +90,8 @@ def vizwiz(out, count):
         if 0.02 <= share <= 0.85:
             by_size["small" if share < 0.15 else "medium" if share < 0.4 else "large"].append(name)
     rng = random.Random(20261222)
-    names = [n for group in by_size.values() for n in rng.sample(group, count // 3)]
+    each, extra = divmod(count, len(by_size))
+    names = [n for i, group in enumerate(by_size.values()) for n in rng.sample(group, each + (i < extra))]
 
     def fetch(chunk):
         with remote_zip(VIZWIZ_IMAGES) as z:
@@ -99,7 +100,7 @@ def vizwiz(out, count):
                 (out / f"v_{Path(name).stem}.jpg").write_bytes(z.read(paths[name]))
 
     with ThreadPoolExecutor(8) as pool:
-        list(pool.map(fetch, [names[i::8] for i in range(8)]))
+        list(pool.map(fetch, [names[i::8] for i in range(min(8, len(names)))]))
     for name in names:
         height, width = labels[name]["Ground Truth Dimensions"]
         mask(width, height, labels[name]["Salient Object"], even_odd=True).save(out / f"v_{Path(name).stem}.png")

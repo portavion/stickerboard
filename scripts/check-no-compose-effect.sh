@@ -3,16 +3,18 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 pattern='\b(LaunchedEffect|DisposableEffect|SideEffect)[[:space:]]*\(|import[[:space:]]+androidx\.compose\.runtime\.(LaunchedEffect|DisposableEffect|SideEffect)'
-dir="$root"
 
 if command -v rg >/dev/null 2>&1; then
-  hits="$(rg -n --glob '*.kt' --glob '!**/build/**' "$pattern" "$dir" || true)"
+  scan=(rg -n --glob '*.kt' --glob '!**/build/**')
 else
-  hits="$(grep -REn --include='*.kt' "$pattern" "$dir" | grep -v '/build/' || true)"
+  scan=(grep -rEn --include='*.kt' --exclude-dir=build)
 fi
 
-if [[ -n $hits ]]; then
+if hits="$("${scan[@]}" "$pattern" "$root")"; then
   echo "Compose effect APIs are banned. Load data before render or use an event." >&2
   printf '%s\n' "$hits" >&2
   exit 1
+else
+  status=$?
+  [[ $status == 1 ]] || exit "$status"
 fi

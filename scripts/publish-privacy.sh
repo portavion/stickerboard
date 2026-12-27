@@ -20,16 +20,45 @@ if [[ ! -d $mirror/.git ]]; then
   exit 1
 fi
 
-dest="$mirror/stickerboard/privacy"
-mkdir -p "$dest"
-cp "$html" "$dest/index.html"
-touch "$mirror/.nojekyll"
+cd "$mirror"
+page=stickerboard/privacy/index.html
+branch=$(git symbolic-ref --short HEAD)
+upstream=$(git rev-parse --symbolic-full-name '@{upstream}')
+origin=$(git remote get-url origin)
+push_url=$(git remote get-url --push --all origin)
+if [[ $upstream != "refs/remotes/origin/$branch" || $origin != "$push_url" ]]; then
+  echo "Expected the mirror to fetch and push the same origin/$branch" >&2
+  exit 1
+fi
+dirty=$(git status --porcelain -- "$page" .nojekyll)
+if [[ -n $dirty || -L stickerboard || -L stickerboard/privacy || -L $page || -L .nojekyll ]]; then
+  echo "Refusing to overwrite local changes or symlinks in the privacy mirror" >&2
+  exit 1
+fi
 
-if [[ -n $(git -C "$mirror" status --porcelain) ]]; then
-  git -C "$mirror" add stickerboard/privacy/index.html .nojekyll
-  effective="$(sed -n 's/.*Effective \([0-9][0-9-]*\).*/\1/p' "$html" | head -1)"
-  git -C "$mirror" commit -m "stickerboard privacy notice ${effective:-update}"
-  git -C "$mirror" push
+git fetch --no-tags origin "refs/heads/$branch"
+base=$(git rev-parse FETCH_HEAD)
+head=$(git rev-parse HEAD)
+effective="$(sed -n 's/.*Effective \([0-9][0-9-]*\).*/\1/p' "$html" | head -1)"
+message="stickerboard privacy notice ${effective:-update}"
+if [[ $head == "$base" ]] && { [[ ! -f .nojekyll ]] || ! cmp -s "$html" "$page"; }; then
+  mkdir -p stickerboard/privacy
+  cp "$html" "$page"
+  touch .nojekyll
+  git add -- "$page" .nojekyll
+  git commit --only -m "$message" -- "$page" .nojekyll
+  head=$(git rev-parse HEAD)
+fi
+
+if [[ $head != "$base" ]]; then
+  pending=$(git log -1 --format='%P %s' "$head")
+  if [[ $pending != "$base $message" || ! -f .nojekyll ]] ||
+     ! git diff --quiet "$base" "$head" -- . ":(exclude)$page" ':(exclude).nojekyll' ||
+     ! git show "$head:$page" | cmp -s - "$html"; then
+    echo "Expected only the current privacy update ahead of origin/$branch" >&2
+    exit 1
+  fi
+  git push --no-follow-tags origin "$head:refs/heads/$branch"
 fi
 
 for _ in $(seq 1 24); do

@@ -49,45 +49,59 @@ jobs:
 
       - name: Accept Android SDK licenses
         run: |
-          SDKMANAGER=$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | tail -n 1)
-          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          SDKMANAGERS=("$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager)
+          yes | "${SDKMANAGERS[-1]}" --licenses >/dev/null || exit "${PIPESTATUS[1]}"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v5
 
       - name: Resolve release metadata
         id: meta
+        env:
+          TRACK: ${{ inputs.track }}
+          STATUS: ${{ inputs.status }}
+          PUBLISH_GH: ${{ inputs.publish_github_release }}
         run: |
-          VERSION_NAME=$(sed -nE 's/.*versionName = "([^"]+)".*/\1/p' app/build.gradle.kts | head -n 1)
-          VERSION_CODE=$(sed -nE 's/.*versionCode = ([0-9]+).*/\1/p' app/build.gradle.kts | head -n 1)
-          if [ "${{ github.event_name }}" = "push" ]; then
-            TAG="${GITHUB_REF_NAME}"
-            if [[ "$TAG" == *-internal* ]]; then
-              TRACK="internal"
-            elif [[ "$TAG" == *-* ]]; then
-              TRACK="alpha"
-            else
-              TRACK="production"
-            fi
+          VERSION_NAME=$(sed -nE 's/^[[:space:]]*versionName = "([^"]+)"[[:space:]]*$/\1/p' app/build.gradle.kts)
+          VERSION_CODE=$(sed -nE 's/^[[:space:]]*versionCode = ([0-9]+)[[:space:]]*$/\1/p' app/build.gradle.kts)
+          if [[ ! $VERSION_CODE =~ ^[1-9][0-9]*$ || ! $VERSION_NAME =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(internal|alpha|beta)(\.[0-9]+)?)?$ ]]; then
+            echo "Invalid or ambiguous Gradle release version" >&2
+            exit 1
+          fi
+          CHANNEL=${BASH_REMATCH[2]}
+          TAG="v${VERSION_NAME}"
+          if [[ $GITHUB_REF_TYPE == tag && $GITHUB_REF_NAME != "$TAG" ]]; then
+            echo "Expected Gradle release tag $TAG, got $GITHUB_REF_NAME" >&2
+            exit 1
+          fi
+          if [[ $GITHUB_EVENT_NAME == push && $GITHUB_REF_TYPE == tag ]]; then
+            case "$CHANNEL" in
+              internal) TRACK="internal" ;;
+              alpha|beta) TRACK="alpha" ;;
+              "") TRACK="production" ;;
+            esac
             STATUS="completed"
             PUBLISH_GH="true"
-          else
-            TAG="v${VERSION_NAME}"
-            TRACK="${{ inputs.track }}"
-            STATUS="${{ inputs.status }}"
-            PUBLISH_GH="${{ inputs.publish_github_release }}"
+          elif [[ $GITHUB_EVENT_NAME != workflow_dispatch ||
+                  ! $TRACK =~ ^(internal|alpha|beta|production)$ ||
+                  ! $STATUS =~ ^(draft|completed)$ ||
+                  ! $PUBLISH_GH =~ ^(true|false)$ ]]; then
+            echo "Invalid release event or manual inputs" >&2
+            exit 1
           fi
           IS_PRERELEASE="false"
-          if [[ "$TAG" == *-* ]]; then
+          if [[ -n "$CHANNEL" ]]; then
             IS_PRERELEASE="true"
           fi
-          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
-          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "track=${TRACK}" >> "$GITHUB_OUTPUT"
-          echo "status=${STATUS}" >> "$GITHUB_OUTPUT"
-          echo "prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
-          echo "publish_gh=${PUBLISH_GH}" >> "$GITHUB_OUTPUT"
+          {
+            echo "version_name=${VERSION_NAME}"
+            echo "version_code=${VERSION_CODE}"
+            echo "tag=${TAG}"
+            echo "track=${TRACK}"
+            echo "status=${STATUS}"
+            echo "prerelease=${IS_PRERELEASE}"
+            echo "publish_gh=${PUBLISH_GH}"
+          } >> "$GITHUB_OUTPUT"
           echo "Releasing ${VERSION_CODE} (${VERSION_NAME}) tag=${TAG} -> Play track=${TRACK} (${STATUS})"
 
       - name: Configure release keystore
@@ -111,7 +125,7 @@ jobs:
       - name: Validate and build signed release artifacts
         run: |
           bash scripts/check-no-compose-effect.sh
-          ./gradlew :app:testDebugUnitTest bundleRelease assembleRelease
+          ./gradlew :app:testDebugUnitTest :app:compileDebugAndroidTestKotlin bundleRelease assembleRelease
 
       - name: Authenticate to Google Cloud (Workload Identity Federation)
         id: google-auth
