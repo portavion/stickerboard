@@ -8,7 +8,6 @@ import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.res.ColorStateList
-import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
@@ -16,6 +15,7 @@ import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.graphics.drawable.StateListDrawable
 import android.inputmethodservice.InputMethodService
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -28,6 +28,7 @@ import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
@@ -63,7 +64,6 @@ class StickerImeService : InputMethodService() {
     private val deliveryExecutor = Executors.newSingleThreadExecutor()
     private val fxBaker = FxBaker()
     private var grid = GridAdapter()
-    // True from a tap until the next input view starts, so a double tap sends one sticker.
     private var sending = false
     private var inputGeneration = 0
     private var list: RecyclerView? = null
@@ -93,7 +93,6 @@ class StickerImeService : InputMethodService() {
     private var sheetSendBtn: TextView? = null
     private var sheetChipRow: LinearLayout? = null
     private var sheetSticker: Sticker? = null
-    private var sheetBitmap: Bitmap? = null
     private var sheetFx: StickerFx = StickerFx.Hellfire
 
     override fun onEvaluateFullscreenMode() = false
@@ -135,20 +134,9 @@ class StickerImeService : InputMethodService() {
         tabs.clear()
         for (target in Shelf.entries) {
             val tab = ImageView(this).apply {
-                setImageResource(
-                    when (target) {
-                        Shelf.Favourites -> R.drawable.ic_shelf_favourites
-                        Shelf.Recents -> R.drawable.ic_shelf_recents
-                        Shelf.Library -> R.drawable.ic_shelf_library
-                    }
-                )
-                contentDescription = getString(
-                    when (target) {
-                        Shelf.Favourites -> R.string.shelf_favourites
-                        Shelf.Recents -> R.string.shelf_recents
-                        Shelf.Library -> R.string.shelf_library
-                    }
-                )
+                val (icon, label) = target.resources
+                setImageResource(icon)
+                contentDescription = getString(label)
                 scaleType = ImageView.ScaleType.FIT_CENTER
                 setPadding(dp(13), dp(6), dp(13), dp(6))
                 setOnClickListener { show(target) }
@@ -270,7 +258,7 @@ class StickerImeService : InputMethodService() {
                     typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                     gravity = Gravity.CENTER_VERTICAL
                     setCompoundDrawablesRelative(
-                        icon(R.drawable.ic_kb_open_in_new, onAccent), null, null, null
+                        icon(R.drawable.ic_pv_open_in_new, onAccent), null, null, null
                     )
                     compoundDrawablePadding = dp(6)
                     setPadding(dp(16), 0, dp(16), 0)
@@ -472,7 +460,6 @@ class StickerImeService : InputMethodService() {
         )
     }
 
-    // Fills the grid with [next], marks its tab, and shows the empty state when it has nothing.
     private fun show(next: Shelf) {
         shelf = next
         val ink = getColor(R.color.sb_ink)
@@ -601,7 +588,6 @@ class StickerImeService : InputMethodService() {
                     decoded.recycle()
                     return@post
                 }
-                sheetBitmap = decoded
                 preview.setSticker(decoded)
             }
         }
@@ -611,7 +597,6 @@ class StickerImeService : InputMethodService() {
         sheetPreview?.stopPreview()
         sheetPreview = null
         sheetPreviewHost?.removeAllViews()
-        sheetBitmap = null
         sheetSticker = null
         fxSheet?.visibility = View.GONE
     }
@@ -701,7 +686,6 @@ class StickerImeService : InputMethodService() {
         cellView: View?,
     ) {
         if (index >= plans.size) {
-            cellView?.alpha = 1f
             copyWithFxAndFinish(sticker, fx, cellView, gen)
             return
         }
@@ -715,11 +699,8 @@ class StickerImeService : InputMethodService() {
         deliveryExecutor.execute {
             val file = store.prepareFxDelivery(sticker, fx, plan.kind, fxBaker)
             main.post {
+                if (gen != inputGeneration) return@post
                 cellView?.alpha = 1f
-                if (gen != inputGeneration) {
-                    sending = false
-                    return@post
-                }
                 if (file == null) {
                     tryFxPlan(sticker, fx, plans, index + 1, gen, targetPackage, cellView)
                 } else {
@@ -747,20 +728,7 @@ class StickerImeService : InputMethodService() {
         }
         val plan = plans[index]
         val uri = store.contentUri(this, file)
-        editorInfo.packageName?.let {
-            grantUriPermission(it, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        val committed = InputConnectionCompat.commitContent(
-            ic,
-            editorInfo,
-            InputContentInfoCompat(
-                uri,
-                ClipDescription(file.name, arrayOf(plan.mime)),
-                null
-            ),
-            InputConnectionCompat.INPUT_CONTENT_GRANT_READ_URI_PERMISSION,
-            null
-        )
+        val committed = commitContent(ic, editorInfo, uri, file.name, plan.mime)
         Log.d(TAG, "commitFx ${fx.id}/${plan.kind}:${plan.mime} bytes=${file.length()} ok=$committed")
         if (committed) {
             disarmAndFinishSend(sticker)
@@ -790,11 +758,8 @@ class StickerImeService : InputMethodService() {
         deliveryExecutor.execute {
             val file = store.prepareFxDelivery(sticker, fx, FxDeliveryKind.AnimatedGif, fxBaker)
             main.post {
+                if (gen != inputGeneration) return@post
                 cellView?.alpha = 1f
-                if (gen != inputGeneration) {
-                    sending = false
-                    return@post
-                }
                 if (file != null) {
                     copyFileToClipboard(file)
                 } else {
@@ -841,10 +806,7 @@ class StickerImeService : InputMethodService() {
                 null
             }
             main.post {
-                if (gen != inputGeneration) {
-                    sending = false
-                    return@post
-                }
+                if (gen != inputGeneration) return@post
                 if (primary == null) {
                     tryPlan(sticker, plans, index + 1, gen, targetPackage)
                 } else {
@@ -876,20 +838,7 @@ class StickerImeService : InputMethodService() {
         } else {
             baseUri
         }
-        editorInfo.packageName?.let {
-            grantUriPermission(it, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        val committed = InputConnectionCompat.commitContent(
-            ic,
-            editorInfo,
-            InputContentInfoCompat(
-                uri,
-                ClipDescription(file.name, arrayOf(plan.mime)),
-                null
-            ),
-            InputConnectionCompat.INPUT_CONTENT_GRANT_READ_URI_PERMISSION,
-            null
-        )
+        val committed = commitContent(ic, editorInfo, uri, file.name, plan.mime)
         Log.d(
             TAG,
             "commit ${plan.variant}:${plan.mime}${secondaryFile?.let { "+${plan.secondaryVariant}" }.orEmpty()} bytes=${file.length()} ok=$committed"
@@ -901,6 +850,25 @@ class StickerImeService : InputMethodService() {
         }
     }
 
+    private fun commitContent(
+        ic: InputConnection,
+        editorInfo: EditorInfo,
+        uri: Uri,
+        name: String,
+        mime: String,
+    ): Boolean {
+        editorInfo.packageName?.let {
+            grantUriPermission(it, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        return InputConnectionCompat.commitContent(
+            ic,
+            editorInfo,
+            InputContentInfoCompat(uri, ClipDescription(name, arrayOf(mime)), null),
+            InputConnectionCompat.INPUT_CONTENT_GRANT_READ_URI_PERMISSION,
+            null
+        )
+    }
+
     private fun finishWithClipboard(sticker: Sticker) {
         copyToClipboard(sticker)
         Toast.makeText(this, R.string.paste_from_clipboard, Toast.LENGTH_LONG).show()
@@ -909,8 +877,10 @@ class StickerImeService : InputMethodService() {
 
     private fun finishSend(sticker: Sticker) {
         ranks.recordSend(sticker)
-        // Leave the pressed tile on screen for a beat so a hit reads as a hit.
-        main.postDelayed(::goBackToPreviousIme, SWITCH_BACK_MS)
+        val gen = inputGeneration
+        main.postDelayed({
+            if (gen == inputGeneration && !goBackToPreviousIme()) sending = false
+        }, SWITCH_BACK_MS)
     }
 
     private fun copyToClipboard(sticker: Sticker) {
@@ -926,14 +896,13 @@ class StickerImeService : InputMethodService() {
         getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
     }
 
-    private fun goBackToPreviousIme() {
+    private fun goBackToPreviousIme(): Boolean =
         if (Build.VERSION.SDK_INT >= 28) {
             switchToPreviousInputMethod()
         } else {
             val token = window?.window?.attributes?.token
             getSystemService(InputMethodManager::class.java).switchToLastInputMethod(token)
         }
-    }
 
     // A fully rounded fill that ripples in [ripple]. The mask keeps transparent fills rippling.
     private fun pill(fill: Int, ripple: Int): Drawable {
@@ -1027,6 +996,7 @@ class StickerImeService : InputMethodService() {
 
         override fun onBindViewHolder(holder: Holder, position: Int) {
             val sticker = stickers[position]
+            holder.itemView.alpha = 1f
             holder.image.setImageBitmap(StickerStore.decode(sticker.sent))
             val effectiveFx = if (currentArmedFx != StickerFx.None) currentArmedFx else sticker.fx
             if (effectiveFx != StickerFx.None) {

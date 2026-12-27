@@ -1,8 +1,9 @@
 package com.portavion.stickerboard
 
 import android.content.Context
-import android.graphics.BitmapFactory
 import android.content.Intent
+import android.graphics.BitmapFactory
+import android.net.Uri
 import android.provider.Settings
 import android.view.inputmethod.InputMethodManager
 import androidx.activity.compose.BackHandler
@@ -14,6 +15,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.content.MediaType
+import androidx.compose.foundation.content.TransferableContent
 import androidx.compose.foundation.content.consume
 import androidx.compose.foundation.content.contentReceiver
 import androidx.compose.foundation.content.hasMediaType
@@ -119,6 +121,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import java.io.IOException
 import java.time.LocalDate
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -159,9 +162,7 @@ class LibraryState(context: Context) {
     /** The one snackbar host for every result on this screen. */
     val snackbar = SnackbarHostState()
 
-    /** Every sticker on disk, sorted onto the Favourites, Recents and Library shelves. */
-    var shelves by mutableStateOf(Shelves.empty<Sticker>())
-        private set
+    private var shelves by mutableStateOf(Shelves.empty<Sticker>())
 
     /** The shelf on screen. Change it with [show]. */
     var shelf by mutableStateOf(Shelf.Library)
@@ -174,9 +175,7 @@ class LibraryState(context: Context) {
     /** Stems of the selected stickers. Empty outside selection mode. */
     var selected by mutableStateOf(emptySet<String>())
 
-    /** Stickers deleted on screen whose files wait for the Undo snackbar to close. */
-    var pendingDelete by mutableStateOf(emptyList<Sticker>())
-        private set
+    private var pendingDelete = emptySet<String>()
 
     /** Stem of the sticker added last, marked NEW until the next touch. */
     var newest by mutableStateOf<String?>(null)
@@ -207,28 +206,16 @@ class LibraryState(context: Context) {
     }
 
     /** Every sticker in the library except those waiting on Undo, newest first. */
-    val library: List<Sticker>
-        get() {
-            val gone = pendingDelete.mapTo(HashSet()) { it.stem }
-            return shelves.library.map { it.item }.filterNot { it.stem in gone }
-        }
+    val library: List<Sticker> get() = shelves.library.map { it.item }
 
     /** Stickers on the current shelf, in shelf order, except those waiting on Undo. */
-    val visible: List<Ranked<Sticker>>
-        get() {
-            val gone = pendingDelete.mapTo(HashSet()) { it.stem }
-            return shelves[shelf].filterNot { it.item.stem in gone }
-        }
+    val visible: List<Ranked<Sticker>> get() = shelves[shelf]
 
     /** The [library] with favourites first, then recents. */
     val topStickers: List<Sticker>
-        get() {
-            val here = library.mapTo(HashSet()) { it.stem }
-            return (shelves.favourites + shelves.recents + shelves.library)
-                .map { it.item }
-                .filter { it.stem in here }
-                .distinctBy { it.stem }
-        }
+        get() = (shelves.favourites + shelves.recents + shelves.library)
+            .map { it.item }
+            .distinctBy { it.stem }
 
     /** Whether every selected sticker is already a favourite, so the star removes them. */
     val selectionPinned: Boolean
@@ -245,7 +232,7 @@ class LibraryState(context: Context) {
     /** Re-reads the stickers on disk, their pins and recents, the unlocks, and whether the keyboard is turned on. */
     fun refresh() {
         entitlements = fxStore.read()
-        shelves = ranks.shelves(store)
+        shelves = ranks.shelves(store, pendingDelete)
         // A sticker that left the shelf on screen can't stay selected where nobody sees it.
         val here = visible.mapTo(HashSet()) { it.item.stem }
         if (!here.containsAll(selected)) selected = selected.filterTo(LinkedHashSet()) { it in here }
@@ -276,7 +263,7 @@ class LibraryState(context: Context) {
     /** Moves the [movable] favourite one place along the shelf. It stays selected for the next tap. */
     fun moveSelected(move: Move) {
         val favourite = movable ?: return
-        ranks.movePin(favourite.item, move)
+        ranks.movePin(favourite.item, move, pendingDelete)
         refresh()
     }
 
@@ -373,6 +360,16 @@ class LibraryState(context: Context) {
         )
     }
 
+    /** Copies shared and picked images in provider order without blocking the main thread. */
+    fun addImages(scope: CoroutineScope, uris: List<Uri>) {
+        scope.launch {
+            val added = withContext(Dispatchers.IO) {
+                uris.mapNotNull { (store.import(app, it) as? ImportResult.Saved)?.sticker }
+            }
+            reportAdded(scope, added)
+        }
+    }
+
     /**
      * Reports stickers just added from Photos, Paste or a share, and marks the newest one.
      * An empty [added] means every image failed. One editable sticker gets a Make sticker action.
@@ -409,7 +406,8 @@ class LibraryState(context: Context) {
         selected = emptySet()
         if (doomed.isEmpty()) return
         val stems = doomed.mapTo(HashSet()) { it.stem }
-        pendingDelete = pendingDelete + doomed
+        pendingDelete += stems
+        shelves = ranks.shelves(store, pendingDelete)
         scope.launch {
             try {
                 val result = say(
@@ -418,7 +416,7 @@ class LibraryState(context: Context) {
                 )
                 if (result != SnackbarResult.ActionPerformed) doomed.forEach(store::delete)
             } finally {
-                pendingDelete = pendingDelete.filterNot { it.stem in stems }
+                pendingDelete -= stems
                 refresh()
             }
         }
@@ -443,7 +441,7 @@ fun LibraryScreen(state: LibraryState) {
         ActivityResultContracts.PickMultipleVisualMedia()
     ) { uris ->
         if (uris.isEmpty()) return@rememberLauncherForActivityResult
-        state.reportAdded(scope, uris.mapNotNull { (state.store.import(context, it) as? ImportResult.Saved)?.sticker })
+        state.addImages(scope, uris)
     }
 
     val exporter = rememberLauncherForActivityResult(
@@ -475,7 +473,12 @@ fun LibraryScreen(state: LibraryState) {
                 when (result) {
                     is RestoreResult.Done -> {
                         state.refresh()
-                        state.say(context.resources.getQuantityString(R.plurals.imported, result.written, result.written))
+                        val message = if (result.failed > 0) {
+                            context.getString(R.string.import_partial, result.written, result.failed)
+                        } else {
+                            context.resources.getQuantityString(R.plurals.imported, result.written, result.written)
+                        }
+                        state.say(message)
                     }
                     RestoreResult.NotAZip -> state.say(context.getString(R.string.import_not_zip))
                     RestoreResult.Unreadable -> state.say(context.getString(R.string.import_unreadable))
@@ -489,14 +492,15 @@ fun LibraryScreen(state: LibraryState) {
     val pickPhotos = {
         picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
     }
-    val paste = {
-        when (val result = pasteStickers(context, state.store)) {
-            is PasteResult.Saved -> state.reportAdded(scope, result.stickers)
-            PasteResult.Empty -> scope.launch { state.say(context.getString(R.string.paste_empty)) }
-            PasteResult.NotAnImage -> scope.launch { state.say(context.getString(R.string.paste_not_image)) }
-            PasteResult.Unreadable -> scope.launch { state.say(context.getString(R.string.paste_unreadable)) }
+    val paste: () -> Unit = {
+        scope.launch {
+            when (val result = withContext(Dispatchers.IO) { pasteStickers(context, state.store) }) {
+                is PasteResult.Saved -> state.reportAdded(scope, result.stickers)
+                PasteResult.Empty -> state.say(context.getString(R.string.paste_empty))
+                PasteResult.NotAnImage -> state.say(context.getString(R.string.paste_not_image))
+                PasteResult.Unreadable -> state.say(context.getString(R.string.paste_unreadable))
+            }
         }
-        Unit
     }
 
     when (val open = state.overlay) {
@@ -717,11 +721,9 @@ fun LibraryScreen(state: LibraryState) {
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            // Keyboard setup card: stays until the keyboard is on and the user taps Done.
             if (!(state.keyboardOn && state.setupDone)) {
                 item(key = "header/setup", span = { GridItemSpan(maxLineSpan) }) {
                     val test = rememberTextFieldState()
-                    // The sticker the keyboard sent into the test field, proof that setup worked.
                     var received by remember { mutableStateOf<ImageBitmap?>(null) }
                     Column(
                         Modifier
@@ -736,7 +738,6 @@ fun LibraryScreen(state: LibraryState) {
                             style = MaterialTheme.typography.titleLarge.copy(fontSize = 18.sp),
                             color = colors.onPrimaryContainer,
                         )
-                        // Step 1: turn the keyboard on in system settings.
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             Box(
                                 Modifier
@@ -766,7 +767,6 @@ fun LibraryScreen(state: LibraryState) {
                                 }
                             }
                         }
-                        // Step 2: try it in a real field, so switching keyboards has somewhere to type.
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             Box(
                                 Modifier
@@ -789,13 +789,25 @@ fun LibraryScreen(state: LibraryState) {
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .contentReceiver { content ->
-                                            if (!content.hasMediaType(MediaType.Image)) return@contentReceiver content
+                                            if (content.source != TransferableContent.Source.Keyboard ||
+                                                !content.hasMediaType(MediaType.Image)
+                                            ) return@contentReceiver content
                                             content.consume { item ->
-                                                val bitmap = item.uri?.let { uri ->
-                                                    context.contentResolver.openInputStream(uri)?.use(BitmapFactory::decodeStream)
+                                                val uri = item.uri ?: return@consume false
+                                                if (uri.scheme != "content" || uri.authority != "${context.packageName}.fileprovider") {
+                                                    return@consume false
                                                 }
-                                                if (bitmap != null) received = bitmap.asImageBitmap()
-                                                bitmap != null
+                                                val bitmap = try {
+                                                    context.contentResolver.openInputStream(uri)?.use(BitmapFactory::decodeStream)
+                                                } catch (_: IOException) {
+                                                    null
+                                                } catch (_: SecurityException) {
+                                                    null
+                                                } catch (_: IllegalArgumentException) {
+                                                    null
+                                                } ?: return@consume false
+                                                received = bitmap.asImageBitmap()
+                                                true
                                             }
                                         },
                                     decorator = { field ->
@@ -865,11 +877,7 @@ fun LibraryScreen(state: LibraryState) {
                         onOpen = {
                             state.openShop(
                                 scope,
-                                when (val target = banner.target) {
-                                    is BannerTarget.Pack -> FxCatalog.pack(target.packId)?.let(ShopSheet::Pack)
-                                    is BannerTarget.Single -> ShopSheet.Single(target.fx)
-                                    BannerTarget.Shop -> null
-                                },
+                                FxCatalog.pack(banner.packId)?.let(ShopSheet::Pack),
                             )
                         },
                         onDismiss = { state.dismissBanner(banner.id) },
@@ -878,7 +886,6 @@ fun LibraryScreen(state: LibraryState) {
             }
 
             if (total == 0) {
-                // Empty library: a small die-cut cluster, then the three ways stickers get in.
                 item(key = "header/empty", span = { GridItemSpan(maxLineSpan) }) {
                     val ways = listOf(
                         Way(painterResource(R.drawable.ic_lib_photo_library), R.string.lib_way_photos, R.string.lib_way_photos_sub, pickPhotos),
@@ -982,11 +989,7 @@ fun LibraryScreen(state: LibraryState) {
                         divider = { HorizontalDivider(color = colors.outlineVariant) },
                     ) {
                         Shelf.entries.forEach { shelf ->
-                            val (icon, label) = when (shelf) {
-                                Shelf.Favourites -> R.drawable.ic_shelf_favourites to R.string.shelf_favourites
-                                Shelf.Recents -> R.drawable.ic_shelf_recents to R.string.shelf_recents
-                                Shelf.Library -> R.drawable.ic_shelf_library to R.string.shelf_library
-                            }
+                            val (icon, label) = shelf.resources
                             Tab(
                                 selected = shelf == state.shelf,
                                 onClick = { state.show(shelf) },
@@ -1049,8 +1052,7 @@ fun LibraryScreen(state: LibraryState) {
                     }
                 }
 
-                // One-time hint: tapping a sticker opens the editor.
-                if (!state.hintSeen && !selecting && visible.isNotEmpty()) {
+                if (!state.hintSeen && !selecting && visible.any { it.item.editable }) {
                     item(key = "header/hint", span = { GridItemSpan(maxLineSpan) }) {
                         Row(
                             Modifier

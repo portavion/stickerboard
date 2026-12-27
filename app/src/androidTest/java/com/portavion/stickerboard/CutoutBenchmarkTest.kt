@@ -34,7 +34,7 @@ class CutoutBenchmarkTest {
         val holder = launch { CutoutModel.keepLoaded(context) }
         val scores = photos.map { photo ->
             val source = StickerStore.decode(ImageFile(photo, ImageFormat.JPEG), maxPx = 1024)!!
-            val cut = when (val result = segment(context, source)) {
+            val cut = when (val result = CutoutModel.segment(context, source)) {
                 is Segmentation.Cut -> result.raster
                 Segmentation.Failure.NoSubject -> null
                 else -> error("${photo.name}: $result")

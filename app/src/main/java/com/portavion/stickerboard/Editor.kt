@@ -160,7 +160,8 @@ sealed interface CutoutState {
     /** Opened straight on a saved sticker without running a fresh cutout. */
     data object Idle : CutoutState
     data object Running : CutoutState
-    data class Done(val cut: Raster) : CutoutState
+    data object Paused : CutoutState
+    data object Done : CutoutState
     data class Failed(val why: Segmentation.Failure) : CutoutState
 }
 
@@ -247,10 +248,6 @@ sealed interface Editor {
     }
 }
 
-/** Cuts the subject out of [source] using the bundled on-device segmentation model. */
-suspend fun segment(context: Context, source: Bitmap): Segmentation =
-    CutoutModel.segment(context, source)
-
 /** One open editor: the sticker being edited, its [Editor] state, and the jobs that feed it. */
 class EditorSession private constructor(
     val sticker: Sticker,
@@ -294,7 +291,7 @@ class EditorSession private constructor(
             return
         }
         val previews = buildMap {
-            put(Style.Original, orientedPhoto(ready.source, edit.orientation).applyCrop(edit.crop))
+            put(Style.Original, orientedPhoto(ready.source, edit.orientation).applyCrop(edit.crop, edit.orientation))
             if (edit.isIdentity && ready.saved != null) put(Style.Saved, ready.saved)
         }
         state = ready.copy(
@@ -354,35 +351,39 @@ class EditorSession private constructor(
 
     /**
      * Applies [Editor.Ready.saveAction] to [store], then calls [onSaved]. When the look can't be
-     * written it calls [onFailed] and stays open, so the person can try again or pick another style.
+     * written or cleared it calls [onFailed] and stays open for another attempt.
      * Does nothing while [entitlements] leave the picked effect locked.
      */
     fun save(store: StickerStore, entitlements: FxEntitlements, onSaved: () -> Unit, onFailed: () -> Unit) {
         val ready = state as? Editor.Ready ?: return
-        val styles = ready.step as? EditorStep.StyleStage ?: return
-        if (!ready.canSave(entitlements)) return
-        cancel()
-        updateStyles { it.copy(saving = true) }
-        saveJob = scope.launch(Dispatchers.Main.immediate) {
-            val saved = when (val action = ready.saveAction(entitlements)) {
-                SaveAction.None -> true
-                SaveAction.Locked -> false
-                SaveAction.ClearLook -> {
-                    withContext(Dispatchers.IO) { store.clearLook(sticker) }
-                    true
-                }
-                is SaveAction.Write -> {
-                    val pixels = styles.previews.getValue(action.style)
-                    withContext(Dispatchers.IO) { store.saveLook(sticker, pixels, styles.fx) } != null
-                }
+        when (val action = ready.saveAction(entitlements)) {
+            SaveAction.None, SaveAction.Locked -> return
+            SaveAction.ClearLook -> useOriginal(store, onSaved, onFailed)
+            is SaveAction.Write -> persist(onSaved, onFailed) { styles ->
+                store.saveLook(sticker, styles.previews.getValue(action.style), styles.fx) != null
             }
-            if (saved) {
+        }
+    }
+
+    /** Clears the saved look regardless of the current crop or effect, keeping the editor open on failure. */
+    fun useOriginal(store: StickerStore, onSaved: () -> Unit, onFailed: () -> Unit) =
+        persist(onSaved, onFailed) { store.clearLook(sticker) }
+
+    private fun persist(onSaved: () -> Unit, onFailed: () -> Unit, write: (EditorStep.StyleStage) -> Boolean) {
+        val ready = state as? Editor.Ready ?: return
+        val styles = ready.step as? EditorStep.StyleStage ?: return
+        if (styles.saving) return
+        segmentJob?.cancel()
+        val cutout = if (styles.cutout is CutoutState.Running) CutoutState.Paused else styles.cutout
+        state = ready.copy(step = styles.copy(cutout = cutout, saving = true))
+        saveJob = scope.launch(Dispatchers.Main.immediate) {
+            if (withContext(Dispatchers.IO) { write(styles) }) {
                 onSaved()
                 return@launch
             }
-            updateStyles { it.copy(saving = false) }
-            onFailed()
+            state = ready
             if (styles.cutout is CutoutState.Running) startCutout()
+            onFailed()
         }
     }
 
@@ -408,7 +409,7 @@ class EditorSession private constructor(
         val styles = (state as? Editor.Ready)?.step as? EditorStep.StyleStage ?: return
         val prepared = styles.previews.getValue(Style.Original)
         segmentJob = scope.launch(Dispatchers.Main.immediate) {
-            when (val segmentation = segment(context, prepared)) {
+            when (val segmentation = CutoutModel.segment(context, prepared)) {
                 is Segmentation.Cut -> {
                     val looks = withContext(Dispatchers.Default) {
                         Look.all.associate { Style.Styled(it) to it.render(segmentation.raster).toBitmap() }
@@ -416,7 +417,7 @@ class EditorSession private constructor(
                     updateStyles {
                         val saved = it.previews.filterKeys { style -> style == Style.Saved }
                         it.copy(
-                            cutout = CutoutState.Done(segmentation.raster),
+                            cutout = CutoutState.Done,
                             previews = mapOf(Style.Original to prepared) + looks + saved,
                         )
                     }
@@ -534,6 +535,7 @@ fun EditorRoute(
         val step = (state as? Editor.Ready)?.step
         if (state is Editor.Ready && step is EditorStep.StyleStage) {
             val savedView = step.cutout is CutoutState.Idle
+            val onSaveFailed = { Toast.makeText(context, R.string.save_failed, Toast.LENGTH_LONG).show() }
             TopBar(
                 title = if (savedView) R.string.editor_edit_sticker else R.string.editor_title,
                 navigation = {
@@ -549,14 +551,7 @@ fun EditorRoute(
                 },
             ) {
                 Button(
-                    onClick = {
-                        session.save(
-                            store,
-                            entitlements,
-                            onSaved = onDone,
-                            onFailed = { Toast.makeText(context, R.string.save_failed, Toast.LENGTH_LONG).show() },
-                        )
-                    },
+                    onClick = { session.save(store, entitlements, onDone, onSaveFailed) },
                     enabled = state.canSave(entitlements),
                 ) { Text(stringResource(R.string.look_save)) }
             }
@@ -571,10 +566,7 @@ fun EditorRoute(
                 onPickFx = session::pickFx,
                 onRetry = session::retry,
                 onEditPhoto = session::backToAdjust,
-                onUseOriginal = {
-                    store.clearLook(session.sticker)
-                    close()
-                },
+                onUseOriginal = { session.useOriginal(store, onDone, onSaveFailed) },
             )
             packSheet?.let { pack ->
                 PackDetailSheet(
@@ -621,7 +613,6 @@ fun EditorRoute(
                 bitmap = step.photo,
                 crop = step.edit.crop,
                 aspectRatio = step.edit.aspect.ratio,
-                enabled = true,
                 onCropChange = { crop -> session.edit { it.withCrop(crop) } },
                 modifier = stage,
             )
@@ -776,32 +767,7 @@ private fun ColumnScope.StyleStage(
                 )
             }
         }
-        if (step.saving) {
-            Surface(
-                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 14.dp),
-                shape = CircleShape,
-                color = colors.surfaceContainerLowest,
-                shadowElevation = 6.dp,
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(18.dp),
-                        strokeWidth = 2.5.dp,
-                        trackColor = colors.primaryContainer,
-                    )
-                    Text(
-                        stringResource(R.string.editor_saving),
-                        style = MaterialTheme.typography.labelLarge,
-                    )
-                }
-            }
-        }
         if (step.cutout is CutoutState.Running) {
-            // Dim the photo and sweep a soft band of light over it while the cutout runs.
             val sweep by rememberInfiniteTransition(label = "scan").animateFloat(
                 initialValue = 0f,
                 targetValue = 1f,
@@ -823,6 +789,8 @@ private fun ColumnScope.StyleStage(
                     )
                 }
             )
+        }
+        if (step.saving || step.cutout is CutoutState.Running) {
             Surface(
                 modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 14.dp),
                 shape = CircleShape,
@@ -840,7 +808,7 @@ private fun ColumnScope.StyleStage(
                         trackColor = colors.primaryContainer,
                     )
                     Text(
-                        stringResource(R.string.editor_finding),
+                        stringResource(if (step.saving) R.string.editor_saving else R.string.editor_finding),
                         style = MaterialTheme.typography.labelLarge,
                     )
                 }
@@ -852,7 +820,7 @@ private fun ColumnScope.StyleStage(
         UnlockBar(step.fx, onUnlock = { onUnlockFx(step.fx) }, onOpenPack = onOpenPack)
     }
     when (val cutout = step.cutout) {
-        is CutoutState.Running -> PlaceholderTiles()
+        is CutoutState.Running, is CutoutState.Paused -> PlaceholderTiles()
         is CutoutState.Idle, is CutoutState.Done -> Column(
             Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),

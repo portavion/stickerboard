@@ -54,7 +54,6 @@ fun CropStage(
     bitmap: Bitmap,
     crop: CropRect,
     aspectRatio: Float?,
-    enabled: Boolean,
     onCropChange: (CropRect) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -85,8 +84,8 @@ fun CropStage(
             .clip(RoundedCornerShape(24.dp))
             .background(colorResource(R.color.sb_crop_stage))
             .onSizeChanged { stage = it }
-            .pointerInput(enabled, bitmap, imageRect) {
-                if (!enabled || imageRect.isEmpty) return@pointerInput
+            .pointerInput(bitmap, imageRect) {
+                if (imageRect.isEmpty) return@pointerInput
                 awaitEachGesture {
                     val down = awaitFirstDown()
                     val startCrop = currentCrop

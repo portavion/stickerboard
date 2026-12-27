@@ -95,6 +95,7 @@ class RankingTest {
         assertEquals(listOf("A"), pinned.pins)
         assertEquals(listOf("A", "B"), pinned.recents)
         val unpinned = pinned.withoutPin("A")
+        assertTrue(unpinned.pins.isEmpty())
         assertEquals(listOf("A", "B"), unpinned.recents)
         assertEquals(
             listOf("A", "B"),
@@ -104,6 +105,16 @@ class RankingTest {
             listOf("C", "B", "A"),
             unpinned.shelves(listOf("C", "B", "A")) { it }.library.map { it.item },
         )
+    }
+
+    @Test
+    fun movesSkipHiddenPinsAndPreserveTheirUndoPosition() {
+        val pins = Ranking.of(listOf("A", "B", "C"), emptyList())
+        val hidden = setOf("B")
+        val moved = pins.withPinMoved("C", Move.Earlier, hidden)
+        assertEquals(listOf("C", "B", "A"), moved.pins)
+        assertEquals(pins, moved.withPinMoved("C", Move.Later, hidden))
+        assertEquals(pins, pins.withPinMoved("C", Move.Earlier, setOf("A", "B")))
     }
 
     @Test

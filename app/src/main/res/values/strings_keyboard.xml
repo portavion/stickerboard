@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="paste_from_clipboard">This app can\'t take stickers, so it\'s on your clipboard. Paste it from Gboard.</string>
+    <string name="paste_from_clipboard">Sticker copied. Paste it from your clipboard.</string>
     <string name="copied">Copied to your clipboard</string>
     <string name="kb_abc">ABC</string>
     <string name="kb_abc_description">Back to your keyboard</string>

@@ -44,7 +44,7 @@ enum class DeliveryVariant(val tag: String, val ext: String) {
     SquareWebp512("sq512a", "webp"),
     StaticGif("sgif512", "gif"),
     FitWebp512("fit512", "webp"),
-    AnimatedGif("anim448", "gif"),
+    AnimatedGif("anim448v2", "gif"),
     TrimmedPng("trimpng", "png"),
     Png("png", "png"),
 }
@@ -63,10 +63,10 @@ data class DeliveryPlan(
 
 /** Outbound representation produced when baking a send-time [StickerFx]. */
 enum class FxDeliveryKind(val tag: String, val ext: String, val sizePx: Int) {
-    WhatsAppAnimatedWebp("wa512v2", "wasticker", STICKER_SIZE_PX),
-    AnimatedWebp("anim512hq", "webp", STICKER_SIZE_PX),
-    AnimatedGif("anim448", "gif", 448),
-    StaticPng("static512", "png", STICKER_SIZE_PX),
+    WhatsAppAnimatedWebp("wa512v3", "wasticker", STICKER_SIZE_PX),
+    AnimatedWebp("anim512hq2", "webp", STICKER_SIZE_PX),
+    AnimatedGif("anim448v2", "gif", 448),
+    StaticPng("static512v2", "png", STICKER_SIZE_PX),
 }
 
 /** A candidate FX representation and MIME type to commit to an editor. */
@@ -108,7 +108,7 @@ fun negotiateFxDelivery(
         if (!isInstagramDm && !preferGif && accepts(MIME_GIF)) {
             add(FxDeliveryPlan(FxDeliveryKind.AnimatedGif, MIME_GIF))
         }
-        if (hasExact(MIME_PNG) || (isEmpty() && accepts(MIME_PNG))) {
+        if (hasExact(MIME_PNG)) {
             add(FxDeliveryPlan(FxDeliveryKind.StaticPng, MIME_PNG))
         }
     }
@@ -116,19 +116,9 @@ fun negotiateFxDelivery(
 
 /** Returns true when [header] begins with a `VP8X` extended WebP chunk matching [requiredMask] and excluding [forbiddenMask]. */
 private fun hasVp8xFlags(header: ByteArray, length: Int, requiredMask: Int, forbiddenMask: Int = 0): Boolean {
-    if (length < 21) return false
-    val isWebp = header[0] == 'R'.code.toByte() &&
-        header[1] == 'I'.code.toByte() &&
-        header[2] == 'F'.code.toByte() &&
-        header[3] == 'F'.code.toByte() &&
-        header[8] == 'W'.code.toByte() &&
-        header[9] == 'E'.code.toByte() &&
-        header[10] == 'B'.code.toByte() &&
-        header[11] == 'P'.code.toByte()
-    val isVp8x = header[12] == 'V'.code.toByte() &&
-        header[13] == 'P'.code.toByte() &&
-        header[14] == '8'.code.toByte() &&
-        header[15] == 'X'.code.toByte()
+    if (length < 21 || header.size < 21) return false
+    val isWebp = matchesAscii(header, 0, "RIFF") && matchesAscii(header, 8, "WEBP")
+    val isVp8x = matchesAscii(header, 12, "VP8X")
     val flags = header[20].toInt() and 0xFF
     return isWebp && isVp8x && (flags and requiredMask) == requiredMask && (flags and forbiddenMask) == 0
 }
@@ -223,7 +213,7 @@ fun negotiateDelivery(
         hasExact(MIME_WEBP) || hasWildcard -> plans += DeliveryPlan(DeliveryVariant.FitWebp512, MIME_WEBP)
     }
 
-    if (!isInstagramDm && (hasExact(MIME_PNG) || (plans.isEmpty() && accepts(MIME_PNG)))) {
+    if (!isInstagramDm && hasExact(MIME_PNG)) {
         val pngVariant = if (sourceFormat == ImageFormat.PNG) DeliveryVariant.Original else DeliveryVariant.Png
         plans += DeliveryPlan(pngVariant, MIME_PNG)
     }
@@ -319,36 +309,20 @@ internal fun compressWebpWithin(
     allowLossless: Boolean = true,
 ): ByteArray? {
     val out = ByteArrayOutputStream()
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-        // Messenger's Fresco format check rejects bare VP8L lossless WebP from its sticker converter
-        // and only accepts VP8X-with-alpha (produced by WEBP_LOSSY when transparent pixels exist).
-        if (allowLossless &&
-            bitmap.compress(Bitmap.CompressFormat.WEBP_LOSSLESS, 100, out) &&
-            out.size() <= maxBytes
-        ) {
-            return out.toByteArray()
-        }
-        var last: ByteArray? = null
-        for (quality in LOSSY_QUALITIES) {
-            out.reset()
-            if (!bitmap.compress(Bitmap.CompressFormat.WEBP_LOSSY, quality, out)) continue
-            val bytes = out.toByteArray()
-            last = bytes
-            if (bytes.size <= maxBytes) return bytes
-        }
-        return last
-    }
-    var last: ByteArray? = null
-    val qualities = if (allowLossless) LEGACY_QUALITIES else LOSSY_QUALITIES
+    val modern = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+    // Messenger's Fresco sticker converter requires VP8X with alpha and rejects bare VP8L.
+    if (modern && allowLossless &&
+        bitmap.compress(Bitmap.CompressFormat.WEBP_LOSSLESS, 100, out) && out.size() <= maxBytes
+    ) return out.toByteArray()
+
+    @Suppress("DEPRECATION")
+    val format = if (modern) Bitmap.CompressFormat.WEBP_LOSSY else Bitmap.CompressFormat.WEBP
+    val qualities = if (!modern && allowLossless) LEGACY_QUALITIES else LOSSY_QUALITIES
     for (quality in qualities) {
         out.reset()
-        @Suppress("DEPRECATION")
-        if (!bitmap.compress(Bitmap.CompressFormat.WEBP, quality, out)) continue
-        val bytes = out.toByteArray()
-        last = bytes
-        if (bytes.size <= maxBytes) return bytes
+        if (bitmap.compress(format, quality, out) && out.size() <= maxBytes) return out.toByteArray()
     }
-    return last
+    return null
 }
 
 private val LOSSY_QUALITIES = intArrayOf(90, 80, 70, 60, 50, 35, 20, 10)

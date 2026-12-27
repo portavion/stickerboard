@@ -5,6 +5,7 @@ import android.graphics.Matrix
 import android.media.ExifInterface
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
+import kotlin.math.ulp
 
 private const val FULL_TOLERANCE = 1e-4f
 
@@ -74,16 +75,23 @@ data class CropRect(val left: Float, val top: Float, val right: Float, val botto
         )
     }
 
-    /** This crop in whole pixels of an [imageWidth] by [imageHeight] photo, at least one pixel each way. */
-    fun pixelRect(imageWidth: Int, imageHeight: Int): PixelRect {
-        val w = (width * imageWidth).roundToInt().coerceIn(1, imageWidth)
-        val h = (height * imageHeight).roundToInt().coerceIn(1, imageHeight)
-        return PixelRect(
-            x = (left * imageWidth).roundToInt().coerceIn(0, imageWidth - w),
-            y = (top * imageHeight).roundToInt().coerceIn(0, imageHeight - h),
-            width = w,
-            height = h,
-        )
+    /** Whole pixels to keep, rounding from the source image's origin even after a turn or flip. */
+    fun pixelRect(imageWidth: Int, imageHeight: Int, orientation: Orientation = Orientation()): PixelRect {
+        fun pixels(fraction: Float, size: Int) = ((fraction + 1f.ulp) * size).roundToInt()
+
+        fun offset(start: Float, end: Float, size: Int, span: Int, reversed: Boolean): Int {
+            val origin = if (reversed) size - span - pixels(1f - end, size) else pixels(start, size)
+            return origin.coerceIn(0, size - span)
+        }
+
+        val rotation = orientation.rotation
+        val fromRight = rotation == QuarterTurn.Clockwise90 || rotation == QuarterTurn.HalfTurn
+        val fromBottom = rotation == QuarterTurn.HalfTurn || rotation == QuarterTurn.CounterClockwise90
+        val w = pixels(width, imageWidth).coerceIn(1, imageWidth)
+        val h = pixels(height, imageHeight).coerceIn(1, imageHeight)
+        val x = offset(left, right, imageWidth, w, fromRight xor orientation.flipHorizontal)
+        val y = offset(top, bottom, imageHeight, h, fromBottom)
+        return PixelRect(x, y, w, h)
     }
 
     companion object {
@@ -170,7 +178,7 @@ data class PhotoEdit(
     fun apply(raster: Raster): Raster {
         val turned = raster.rotate(orientation.rotation)
         val oriented = if (orientation.flipHorizontal) turned.flipHorizontal() else turned
-        val kept = crop.pixelRect(oriented.width, oriented.height)
+        val kept = crop.pixelRect(oriented.width, oriented.height, orientation)
         return oriented.crop(kept.x, kept.y, kept.width, kept.height)
     }
 }
@@ -299,12 +307,8 @@ fun Bitmap.applyOrientation(orientation: Orientation): Bitmap {
 }
 
 /** The part of this photo inside [crop]. */
-fun Bitmap.applyCrop(crop: CropRect): Bitmap {
+fun Bitmap.applyCrop(crop: CropRect, orientation: Orientation): Bitmap {
     if (crop.isFull) return this
-    val kept = crop.pixelRect(width, height)
+    val kept = crop.pixelRect(width, height, orientation)
     return Bitmap.createBitmap(this, kept.x, kept.y, kept.width, kept.height)
 }
-
-/** This photo with [edit] applied, matching [PhotoEdit.apply] on its pixels. */
-fun Bitmap.applyPhotoEdit(edit: PhotoEdit): Bitmap =
-    applyOrientation(edit.orientation).applyCrop(edit.crop)

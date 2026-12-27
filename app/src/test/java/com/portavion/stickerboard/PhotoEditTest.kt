@@ -44,6 +44,16 @@ class PhotoEditTest {
         }
         val cropped = PhotoEdit(crop = CropRect(0.125f, 0.25f, 0.5f, 0.75f))
         walk(cropped, Raster(3, 2, intArrayOf(9, 10, 11, 17, 18, 19)), depth = 4)
+        val halfPixel = PhotoEdit(crop = CropRect(0.1875f, 0.125f, 0.5625f, 0.625f))
+        walk(halfPixel, Raster(3, 2, intArrayOf(10, 11, 12, 18, 19, 20)), depth = 4)
+    }
+
+    @Test
+    fun mirroredCropDoesNotRoundDownAfterSubtractingAFractionFromOne() {
+        val source = Raster(10, 1, IntArray(10) { it })
+        val edit = PhotoEdit(crop = CropRect(0.15f, 0f, 0.45f, 1f))
+        assertEquals(Raster(3, 1, intArrayOf(2, 3, 4)), edit.apply(source))
+        assertEquals(Raster(3, 1, intArrayOf(4, 3, 2)), edit.flipHorizontal().apply(source))
     }
 
     @Test
@@ -123,7 +133,7 @@ class PhotoEditTest {
         val fitted = CropRect(0f, 0.8f, 0.2f, 1f).fittedToAspect(4f / 3f, 1f)
         assertEquals(0f, fitted.left, 0f)
         assertEquals(4f / 3f, fitted.width / fitted.height, 1e-3f)
-        assertTrue(fitted.bottom <= 1f)
+        assertEquals(0.9f, (fitted.top + fitted.bottom) / 2f, 1e-4f)
         val panorama = CropRect.Full.fittedToAspect(1f, 10f)
         assertRect(CropRect(0.45f, 0f, 0.55f, 1f), panorama)
     }
@@ -198,7 +208,6 @@ class PhotoEditTest {
                 val at = "${w}x$h $preset $handle $dx,$dy"
                 assertEquals(at, preset.ratio, next.width * w / (next.height * h), 1e-3f)
                 assertTrue(at, minOf(next.width, next.height) >= CropRect.MIN_CROP_FRACTION - 1e-4f)
-                if (handle == CropHandle.Move) continue
                 if (handle.x < 0) assertEquals(at, start.right, next.right, 1e-4f)
                 if (handle.x > 0) assertEquals(at, start.left, next.left, 1e-4f)
                 if (handle.y < 0) assertEquals(at, start.bottom, next.bottom, 1e-4f)

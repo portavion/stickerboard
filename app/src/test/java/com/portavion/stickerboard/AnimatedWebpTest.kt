@@ -1,6 +1,7 @@
 package com.portavion.stickerboard
 
 import java.io.ByteArrayOutputStream
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -30,18 +31,19 @@ class AnimatedWebpTest {
         val singleFrame = riffWebp(
             chunk("VP8X", ByteArray(10)),
             chunk("EXIF", byteArrayOf(1, 2, 3, 4)),
-            chunk("ALPH", byteArrayOf(9, 8, 7)), // odd size -> padded to 4
-            chunk("VP8 ", byteArrayOf(1, 2, 3, 4, 5)), // odd size -> padded to 6
+            chunk("ALPH", byteArrayOf(9, 8, 7)),
+            chunk("VP8 ", byteArrayOf(1, 2, 3, 4, 5)),
         )
         val payload = extractWebpFramePayload(singleFrame)
         assertNotNull(payload)
         payload!!
         assertEquals("ALPH", String(payload, 0, 4))
         assertEquals(3, le32(payload, 4))
-        // 8 header + 3 data + 1 pad = 12
         assertEquals("VP8 ", String(payload, 12, 4))
         assertEquals(5, le32(payload, 16))
         assertEquals(12 + 8 + 6, payload.size)
+        val missingPad = singleFrame.copyOf(singleFrame.size - 1)
+        assertArrayEquals(payload, extractWebpFramePayload(missingPad))
     }
 
     @Test
@@ -99,6 +101,7 @@ class AnimatedWebpTest {
         assertEquals(2, le24(muxed, anmf2Off + 11)) // y/2 = 4/2
         assertEquals(511, le24(muxed, anmf2Off + 14))
         assertEquals(499, le24(muxed, anmf2Off + 17))
+        assertNull(demuxAnimatedWebp(muxed.copyOf(anmf2Off)))
 
         val demuxed = demuxAnimatedWebp(muxed)
         assertNotNull(demuxed)
@@ -112,6 +115,15 @@ class AnimatedWebpTest {
         assertEquals(340, demuxed.frames[0].height)
         assertEquals("RIFF", String(demuxed.frames[0].singleFrameWebp, 0, 4))
         assertEquals("VP8X", String(demuxed.frames[1].singleFrameWebp, 12, 4))
+
+        muxed[38] = 0x7F
+        muxed[67] = 0
+        muxed[anmf2Off + 20] = 90
+        val imported = demuxAnimatedWebp(muxed)!!
+        assertEquals(0x7F, imported.backgroundArgb)
+        assertEquals(listOf(120, 90), imported.frames.map { it.durationMs })
+        assertEquals(listOf(true, false), imported.frames.map { it.blend })
+        assertEquals(listOf(false, true), imported.frames.map { it.disposeToBackground })
     }
 
     @Test
@@ -146,19 +158,44 @@ class AnimatedWebpTest {
         assertEquals(0xF0, gif[10].toInt() and 0xFF)
         assertEquals(0x3B, gif.last().toInt() and 0xFF)
 
-        // Walk GIF89a blocks: header(13) + 2-entry GCT(6) -> NETSCAPE2.0 + 3 LCT frames
+        val decoded = decodeFrames(gif)
+        assertEquals(listOf(0x05, 0x09, 0x09), decoded.map { it.flags })
+        assertEquals(FrameRect(4, 4, 24, 24), decoded[0].rect)
+        assertEquals(FrameRect(4, 4, 24, 24), decoded[1].rect)
+        val last = decoded[2]
+        assertTrue("Expected glow above y=8, got ${last.rect}", last.rect.y < 8)
+        val glowPixels = last.indices.count { (it.toInt() and 0xFF) != 255 } - 16 * 16
+        assertTrue("Expected partial glow, got $glowPixels pixels", glowPixels in 1 until 16 * 6)
+    }
+
+    @Test
+    fun disposalClearsInheritedPixelsEvenWhenOnlyOneOrNoPixelsChange() {
+        val red = IntArray(16) { 0xFFFF0000.toInt() }
+        val partial = red.copyOf().apply { this[5] = 0xFF00FF00.toInt() }
+        for (middle in listOf(red, partial)) {
+            val gif = AnimatedGif.encodeArgbFrames(listOf(red, middle, IntArray(16)), 4, 4, 50)
+            val frames = decodeFrames(gif)
+            assertEquals(0x05, frames[0].flags)
+            assertEquals(0x09, frames[1].flags)
+            assertEquals(FrameRect(0, 0, 4, 4), frames[1].rect)
+            assertTrue(frames[2].indices.all { it == 255.toByte() })
+        }
+    }
+
+    private data class GifFrame(val flags: Int, val rect: FrameRect, val indices: ByteArray)
+
+    private fun decodeFrames(gif: ByteArray): List<GifFrame> {
         var p = 13 + 6
         assertEquals(0x21, gif[p].toInt() and 0xFF)
         assertEquals(0xFF, gif[p + 1].toInt() and 0xFF)
         assertEquals("NETSCAPE2.0", String(gif, p + 3, 11))
         p += 19
 
-        val gceFlagsList = mutableListOf<Int>()
-        val decodedFrames = mutableListOf<Pair<FrameRect, ByteArray>>()
+        val frames = mutableListOf<GifFrame>()
         while (p < gif.size && (gif[p].toInt() and 0xFF) != 0x3B) {
             assertEquals(0x21, gif[p].toInt() and 0xFF)
             assertEquals(0xF9, gif[p + 1].toInt() and 0xFF)
-            gceFlagsList += gif[p + 3].toInt() and 0xFF
+            val flags = gif[p + 3].toInt() and 0xFF
             assertEquals(5, (gif[p + 4].toInt() and 0xFF) or ((gif[p + 5].toInt() and 0xFF) shl 8))
             assertEquals(255, gif[p + 6].toInt() and 0xFF)
             p += 8
@@ -181,24 +218,15 @@ class AnimatedWebpTest {
                 lzw.write(gif, p, len)
                 p += len
             }
-            decodedFrames += FrameRect(fx, fy, fw, fh) to decodeGifLzw(lzw.toByteArray(), minCodeSize, fw * fh)
+            frames += GifFrame(flags, FrameRect(fx, fy, fw, fh), decodeGifLzw(lzw.toByteArray(), minCodeSize, fw * fh))
         }
-        assertEquals(3, decodedFrames.size)
-        // Frame 0 -> 1 keeps same opaque footprint (disposal=1, 0x05); frame 1 -> 2 shrinks (disposal=2, 0x09).
-        assertEquals(listOf(0x05, 0x09, 0x09), gceFlagsList)
-        assertEquals(FrameRect(4, 4, 24, 24), decodedFrames[0].first)
-        assertEquals(FrameRect(4, 4, 24, 24), decodedFrames[1].first)
-        // Frame 2's soft alpha=70 glow at y=2..7 must survive via Bayer alpha dithering (y < 8).
-        assertTrue("Expected alpha-dithered glow above y=8, got ${decodedFrames[2].first}", decodedFrames[2].first.y < 8)
-        val nonTransparentGlow = decodedFrames[2].second.count { (it.toInt() and 0xFF) != 255 }
-        assertTrue("Expected solid + dithered glow pixels, got $nonTransparentGlow", nonTransparentGlow > 16 * 16)
+        return frames
     }
 
     private fun decodeGifLzw(data: ByteArray, minCodeSize: Int, expectedPixels: Int): ByteArray {
         val clear = 1 shl minCodeSize
         val eoi = clear + 1
         var codeSize = minCodeSize + 1
-        var nextCode = eoi + 1
         val table = ArrayList<ByteArray>(4096)
         fun reset() {
             table.clear()
@@ -206,7 +234,6 @@ class AnimatedWebpTest {
             table += ByteArray(0) // clear
             table += ByteArray(0) // eoi
             codeSize = minCodeSize + 1
-            nextCode = eoi + 1
         }
         reset()
 
@@ -238,10 +265,9 @@ class AnimatedWebpTest {
                 else -> error("Invalid LZW code $code (table=${table.size})")
             }
             out.write(entry)
-            if (prev != null && nextCode < 4096) {
+            if (prev != null && table.size < 4096) {
                 table += prev + entry[0]
-                nextCode++
-                if (nextCode == (1 shl codeSize) && codeSize < 12) codeSize++
+                if (table.size == (1 shl codeSize) && codeSize < 12) codeSize++
             }
             prev = entry
         }
@@ -266,16 +292,7 @@ class AnimatedWebpTest {
         val body = ByteArrayOutputStream()
         body.write("WEBP".toByteArray(Charsets.US_ASCII))
         for (c in chunks) body.write(c)
-        val bodyBytes = body.toByteArray()
-        val out = ByteArrayOutputStream(8 + bodyBytes.size)
-        out.write("RIFF".toByteArray(Charsets.US_ASCII))
-        val sz = bodyBytes.size
-        out.write(sz and 0xFF)
-        out.write((sz ushr 8) and 0xFF)
-        out.write((sz ushr 16) and 0xFF)
-        out.write((sz ushr 24) and 0xFF)
-        out.write(bodyBytes)
-        return out.toByteArray()
+        return chunk("RIFF", body.toByteArray())
     }
 
     private fun le24(b: ByteArray, o: Int): Int =

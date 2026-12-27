@@ -15,7 +15,7 @@ class PhotoEditBitmapTest {
         for (turn in QuarterTurn.entries) for (flip in listOf(false, true)) {
             for (crop in listOf(CropRect.Full, CropRect(0.1f, 0.3f, 0.65f, 0.95f))) {
                 val edit = PhotoEdit(Orientation(turn, flip), crop)
-                val edited = bitmap.applyPhotoEdit(edit)
+                val edited = bitmap.applyOrientation(edit.orientation).applyCrop(edit.crop, edit.orientation)
                 val pixels = IntArray(edited.width * edited.height)
                 edited.getPixels(pixels, 0, edited.width, 0, 0, edited.width, edited.height)
                 assertEquals("$edit", edit.apply(raster), Raster(edited.width, edited.height, pixels))

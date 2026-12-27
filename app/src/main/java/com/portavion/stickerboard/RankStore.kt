@@ -4,10 +4,12 @@ import android.content.Context
 import android.content.SharedPreferences
 
 class RankStore private constructor(private val prefs: SharedPreferences) {
-    fun shelves(store: StickerStore): Shelves<Sticker> {
+    /** Builds visible shelves without dropping ranks for stickers awaiting Undo. */
+    fun shelves(store: StickerStore, hidden: Set<String> = emptySet()): Shelves<Sticker> {
         val stickers = store.list()
         val live = stickers.map { it.stem }.toSet()
-        return update { it.retaining(live) }.shelves(stickers) { it.stem }
+        val ranks = update { it.retaining(live) }
+        return ranks.shelves(stickers.filterNot { it.stem in hidden }) { it.stem }
     }
 
     fun pin(sticker: Sticker) {
@@ -18,8 +20,9 @@ class RankStore private constructor(private val prefs: SharedPreferences) {
         update { it.withoutPin(sticker.stem) }
     }
 
-    fun movePin(sticker: Sticker, move: Move) {
-        update { it.withPinMoved(sticker.stem, move) }
+    /** Moves a pin past the nearest visible neighbour. */
+    fun movePin(sticker: Sticker, move: Move, hidden: Set<String>) {
+        update { it.withPinMoved(sticker.stem, move, hidden) }
     }
 
     fun recordSend(sticker: Sticker) {

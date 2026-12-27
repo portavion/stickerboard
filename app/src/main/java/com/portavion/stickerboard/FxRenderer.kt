@@ -47,7 +47,7 @@ internal fun padStickerForFx(
 
 /**
  * Offscreen OpenGL ES 3.00 renderer that bakes a [StickerFx] onto a sticker bitmap as straight
- * RGBA8 frames, ARGB int arrays, or [Bitmap]s.
+ * RGBA8 frames, ARGB int arrays, or a single [Bitmap].
  *
  * Call on a background thread (e.g. the keyboard's delivery executor) and [release] when shutting
  * down.
@@ -58,7 +58,7 @@ class FxBaker {
     /**
      * Renders [frameCount] evenly spaced straight RGBA8 frames (`size * size * 4` bytes each) of
      * [fx] applied to [source] at `[size] x [size]` directly from GL without intermediate [Bitmap]
-     * premultiply/unpremultiply roundtrips. Returns null if EGL / GLES 3.0 initialization fails.
+     * premultiply/unpremultiply roundtrips. Returns null if rendering fails.
      */
     fun bakeRgbaFrames(
         source: Bitmap,
@@ -72,7 +72,7 @@ class FxBaker {
 
     /**
      * Renders the one [Bitmap] frame of [fx] at [loopT] (0 to 1 through the loop) applied to [source]
-     * at `[size] x [size]`. Returns null if EGL / GLES 3.0 initialization fails on the device.
+     * at `[size] x [size]`. Returns null if rendering fails.
      */
     fun bakePreviewFrame(source: Bitmap, fx: StickerFx, size: Int, loopT: Float): Bitmap? {
         val raw = bakeRgbaAt(source, fx, size, listOf(loopT))?.single() ?: return null
@@ -90,7 +90,7 @@ class FxBaker {
             val readBuf = ByteBuffer.allocateDirect(byteLen).order(ByteOrder.nativeOrder())
             val frames = ArrayList<ByteArray>(loopTs.size)
             for (loopT in loopTs) {
-                gl.draw(
+                val drawn = gl.draw(
                     fx = fx,
                     loopT = loopT,
                     width = size,
@@ -98,8 +98,14 @@ class FxBaker {
                     flipY = false,
                     clearRgb = null,
                 )
+                if (!drawn) return null
                 readBuf.position(0)
                 GLES30.glReadPixels(0, 0, size, size, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, readBuf)
+                val error = GLES30.glGetError()
+                if (error != GLES30.GL_NO_ERROR) {
+                    Log.e(TAG, "FX bake failed for ${fx.id} with GL error 0x${error.toString(16)}")
+                    return null
+                }
                 readBuf.position(0)
                 val raw = ByteArray(byteLen)
                 readBuf.get(raw)
@@ -116,8 +122,7 @@ class FxBaker {
 
     /**
      * Renders [frameCount] evenly spaced ARGB frames of [fx] applied to [source] at
-     * `[size] x [size]` without intermediate [Bitmap] allocations. Returns null if EGL / GLES 3.0
-     * initialization fails on the device.
+     * `[size] x [size]` without intermediate [Bitmap] allocations. Returns null if rendering fails.
      */
     fun bakeArgbFrames(
         source: Bitmap,
@@ -127,20 +132,6 @@ class FxBaker {
     ): List<IntArray>? =
         bakeRgbaFrames(source, fx, size, frameCount)?.map { raw ->
             IntArray(size * size).also { rgbaBytesToArgbInts(raw, it) }
-        }
-
-    /**
-     * Renders [frameCount] evenly spaced [Bitmap] frames of [fx] applied to [source] at
-     * `[size] x [size]`. Returns null if EGL / GLES 3.0 initialization fails on the device.
-     */
-    fun bakeFrames(
-        source: Bitmap,
-        fx: StickerFx,
-        size: Int = STICKER_SIZE_PX,
-        frameCount: Int = fx.frameCount,
-    ): List<Bitmap>? =
-        bakeArgbFrames(source, fx, size, frameCount)?.map { argb ->
-            Bitmap.createBitmap(argb, size, size, Bitmap.Config.ARGB_8888)
         }
 
     /** Releases the underlying EGL context and GPU textures. */
@@ -153,7 +144,7 @@ class FxBaker {
         val existing = engine
         if (existing != null && existing.pbufferSize == size) return existing
         existing?.release()
-        return GlFxEngine.createOffscreen(size)?.also { engine = it }
+        return GlFxEngine.createOffscreen(size).also { engine = it }
     }
 
     companion object {
@@ -169,17 +160,16 @@ class FxBaker {
 class FxPreviewView(context: Context, private val backdropColor: Int) :
     TextureView(context), TextureView.SurfaceTextureListener {
 
-    @Volatile private var currentFx: StickerFx = StickerFx.Hellfire
-    @Volatile private var pendingSticker: Bitmap? = null
-    @Volatile private var stickerDirty = false
-    @Volatile private var running = false
+    private data class Preview(
+        val sticker: Bitmap? = null,
+        val fx: StickerFx = StickerFx.Hellfire,
+        val startUptimeMs: Long = 0L,
+        val width: Int = 1,
+        val height: Int = 1,
+    )
 
-    private var thread: HandlerThread? = null
-    private var handler: Handler? = null
-    private var engine: GlFxEngine? = null
-    private var surfaceWidth = 0
-    private var surfaceHeight = 0
-    private var startUptimeMs = 0L
+    @Volatile private var preview = Preview()
+    private var renderer: Renderer? = null
 
     init {
         isOpaque = true
@@ -188,112 +178,91 @@ class FxPreviewView(context: Context, private val backdropColor: Int) :
 
     /** Updates the sticker bitmap rendered by the preview. */
     fun setSticker(bitmap: Bitmap) {
-        if (pendingSticker === bitmap) return
-        pendingSticker = bitmap
-        stickerDirty = true
+        if (preview.sticker !== bitmap) preview = preview.copy(sticker = bitmap)
     }
 
     /** Switches the active shader effect immediately. */
     fun setFx(fx: StickerFx) {
-        if (currentFx == fx) return
-        val prev = currentFx
-        currentFx = fx
-        if (prev.padMaxW != fx.padMaxW ||
-            prev.padMaxH != fx.padMaxH ||
-            prev.padTopBias != fx.padTopBias ||
-            (fx.needsSdf && !prev.needsSdf)
-        ) {
-            stickerDirty = true
-        }
-        startUptimeMs = SystemClock.uptimeMillis()
+        if (preview.fx != fx) preview = preview.copy(fx = fx, startUptimeMs = SystemClock.uptimeMillis())
     }
 
     /** Stops the render loop and releases GPU resources if active. */
     fun stopPreview() {
-        pendingSticker = null
-        stopRenderThread()
-    }
-
-    private fun stopRenderThread() {
-        running = false
-        val h = handler
-        val t = thread
-        handler = null
-        thread = null
-        if (h != null && t != null) {
-            h.removeCallbacksAndMessages(null)
-            h.post {
-                engine?.release()
-                engine = null
-                t.quitSafely()
-            }
-        }
+        renderer?.stop()
+        renderer = null
+        preview = preview.copy(sticker = null)
     }
 
     override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
-        surfaceWidth = width
-        surfaceHeight = height
-        startUptimeMs = SystemClock.uptimeMillis()
-        running = true
-        val t = HandlerThread("sb-fx-preview").apply { start() }
-        val h = Handler(t.looper)
-        thread = t
-        handler = h
-        h.post {
-            val gl = GlFxEngine.createForWindow(surface)
-            if (gl == null) {
-                Log.w(TAG, "Unable to create GLES 3.0 preview surface")
-                return@post
-            }
-            engine = gl
-            stickerDirty = true
-            scheduleNextFrame(h)
-        }
+        preview = preview.copy(width = width, height = height, startUptimeMs = SystemClock.uptimeMillis())
+        renderer = Renderer(surface)
     }
 
     override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
-        surfaceWidth = width
-        surfaceHeight = height
+        preview = preview.copy(width = width, height = height)
     }
 
     override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
-        stopRenderThread()
+        renderer?.stop()
+        renderer = null
         return true
     }
 
     override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
 
-    private fun scheduleNextFrame(h: Handler) {
-        if (!running) return
-        val gl = engine ?: return
-        if (!gl.makeCurrent()) return
-        val fx = currentFx
-        if (stickerDirty) {
-            val src = pendingSticker
-            if (src != null) {
-                stickerDirty = false
+    private inner class Renderer(surface: SurfaceTexture) : Runnable {
+        private val thread = HandlerThread("sb-fx-preview").apply { start() }
+        private val handler = Handler(thread.looper)
+        private var engine: GlFxEngine? = null
+        private var uploaded: Preview? = null
+
+        init {
+            handler.post {
+                engine = GlFxEngine.createForWindow(surface)
+                if (engine == null) {
+                    Log.w(TAG, "Unable to create GLES 3.0 preview surface")
+                    return@post
+                }
+                run()
+            }
+        }
+
+        fun stop() {
+            handler.removeCallbacksAndMessages(null)
+            handler.post {
+                engine?.release()
+                thread.quit()
+            }
+        }
+
+        override fun run() {
+            val gl = engine ?: return
+            if (!gl.makeCurrent()) return
+            val frame = preview
+            val fx = frame.fx
+            val src = frame.sticker
+            if (src != null && (uploaded?.sticker !== src || uploaded?.fx != fx)) {
                 val padded = padStickerForFx(src, PREVIEW_TEX_SIZE, fx)
                 try {
                     gl.uploadSticker(padded, computeSdf = fx.needsSdf)
+                    uploaded = frame
                 } finally {
                     padded.recycle()
                 }
             }
-        }
-        val loopMs = if (fx.loopMs > 0) fx.loopMs else 2400
-        val elapsed = (SystemClock.uptimeMillis() - startUptimeMs).coerceAtLeast(0L)
-        val loopT = (elapsed % loopMs).toFloat() / loopMs.toFloat()
-        gl.draw(
-            fx = fx,
-            loopT = loopT,
-            width = surfaceWidth.coerceAtLeast(1),
-            height = surfaceHeight.coerceAtLeast(1),
-            flipY = true,
-            clearRgb = backdropColor,
-        )
-        gl.swapBuffers()
-        if (running) {
-            h.postDelayed({ scheduleNextFrame(h) }, FRAME_INTERVAL_MS)
+            val loopMs = if (fx.loopMs > 0) fx.loopMs else 2400
+            val elapsed = (SystemClock.uptimeMillis() - frame.startUptimeMs).coerceAtLeast(0L)
+            val loopT = (elapsed % loopMs).toFloat() / loopMs.toFloat()
+            gl.draw(
+                fx = fx,
+                loopT = loopT,
+                width = frame.width.coerceAtLeast(1),
+                height = frame.height.coerceAtLeast(1),
+                flipY = true,
+                clearRgb = backdropColor,
+            )
+            gl.swapBuffers()
+            handler.postDelayed(this, FRAME_INTERVAL_MS)
         }
     }
 
@@ -414,7 +383,7 @@ private class GlFxEngine private constructor(
         height: Int,
         flipY: Boolean,
         clearRgb: Int?,
-    ) {
+    ): Boolean {
         GLES30.glViewport(0, 0, width, height)
         if (clearRgb != null) {
             GLES30.glClearColor(
@@ -430,9 +399,9 @@ private class GlFxEngine private constructor(
             GLES30.glDisable(GLES30.GL_BLEND)
         }
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
-        if (!hasSticker) return
+        if (!hasSticker) return false
 
-        val p = programFor(fx) ?: return
+        val p = programFor(fx) ?: return false
         GLES30.glUseProgram(p.program)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, stickerTex)
@@ -443,8 +412,6 @@ private class GlFxEngine private constructor(
 
         GLES30.glUniform1f(p.uFlipY, if (flipY) 1f else 0f)
         GLES30.glUniform1f(p.uLoopT, loopT)
-        GLES30.glUniform1f(p.uIntensity, 1.04f)
-        GLES30.glUniform1f(p.uScale, 1.0f)
         GLES30.glUniform3f(
             p.uColorA,
             ((fx.colorA ushr 16) and 0xFF) / 255f,
@@ -463,6 +430,7 @@ private class GlFxEngine private constructor(
         GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 0, quad)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
         GLES30.glDisableVertexAttribArray(0)
+        return true
     }
 
     fun release() {
@@ -503,8 +471,6 @@ private class GlFxEngine private constructor(
             uSdf = GLES30.glGetUniformLocation(prog, "uSdf"),
             uFlipY = GLES30.glGetUniformLocation(prog, "uFlipY"),
             uLoopT = GLES30.glGetUniformLocation(prog, "uLoopT"),
-            uIntensity = GLES30.glGetUniformLocation(prog, "uIntensity"),
-            uScale = GLES30.glGetUniformLocation(prog, "uScale"),
             uColorA = GLES30.glGetUniformLocation(prog, "uColorA"),
             uColorB = GLES30.glGetUniformLocation(prog, "uColorB"),
         ).also { programs[fx] = it }
@@ -530,8 +496,6 @@ private class GlFxEngine private constructor(
         val uSdf: Int,
         val uFlipY: Int,
         val uLoopT: Int,
-        val uIntensity: Int,
-        val uScale: Int,
         val uColorA: Int,
         val uColorB: Int,
     )
@@ -606,12 +570,8 @@ private fun argbIntsToPremulRgbaBytes(argb: IntArray): ByteArray {
         val c = argb[i]
         val a = (c ushr 24) and 0xFF
         val o = i * 4
-        if (a == 0) {
-            out[o] = 0
-            out[o + 1] = 0
-            out[o + 2] = 0
-            out[o + 3] = 0
-        } else if (a == 255) {
+        if (a == 0) continue
+        if (a == 255) {
             out[o] = ((c ushr 16) and 0xFF).toByte()
             out[o + 1] = ((c ushr 8) and 0xFF).toByte()
             out[o + 2] = (c and 0xFF).toByte()
@@ -629,7 +589,8 @@ private fun argbIntsToPremulRgbaBytes(argb: IntArray): ByteArray {
     return out
 }
 
-private fun rgbaBytesToArgbInts(rgba: ByteArray, dst: IntArray) {
+/** Packs one straight RGBA byte quartet per pixel into [dst] as ARGB integers. */
+internal fun rgbaBytesToArgbInts(rgba: ByteArray, dst: IntArray) {
     for (i in dst.indices) {
         val o = i * 4
         val r = rgba[o].toInt() and 0xFF

@@ -65,7 +65,7 @@ fun extractWebpFramePayload(webp: ByteArray): ByteArray? {
         val chunkSize = readLe32(webp, pos + 4)
         if (chunkSize < 0) return null
         val payloadEnd = pos + 8 + chunkSize
-        if (payloadEnd > webp.size) return null
+        if (payloadEnd < 0 || payloadEnd > webp.size) return null
         val paddedEnd = (payloadEnd + (chunkSize and 1)).coerceAtMost(webp.size)
         val isAlph = matchesAscii(webp, pos, "ALPH")
         val isVp8 = matchesAscii(webp, pos, "VP8 ")
@@ -125,14 +125,16 @@ fun muxAnimatedWebp(
         body.writeLe24(frame.durationMs.coerceIn(1, 0xFFFFFF))
         body.write(0x03)
         body.write(payload)
-        if ((anmfSize and 1) != 0) body.write(0)
     }
 
-    val bodyBytes = body.toByteArray()
-    val riff = ByteArrayOutputStream(bodyBytes.size + 8)
+    return body.toRiff()
+}
+
+private fun ByteArrayOutputStream.toRiff(): ByteArray {
+    val riff = ByteArrayOutputStream(size() + 8)
     riff.writeAscii("RIFF")
-    riff.writeLe32(bodyBytes.size)
-    riff.write(bodyBytes)
+    riff.writeLe32(size())
+    writeTo(riff)
     return riff.toByteArray()
 }
 
@@ -144,6 +146,8 @@ data class DemuxedWebpFrame(
     val height: Int,
     val durationMs: Int,
     val singleFrameWebp: ByteArray,
+    val blend: Boolean,
+    val disposeToBackground: Boolean,
 )
 
 /** Parsed canvas dimensions and frames of an animated WebP container. */
@@ -151,6 +155,7 @@ data class DemuxedAnimatedWebp(
     val canvasWidth: Int,
     val canvasHeight: Int,
     val frames: List<DemuxedWebpFrame>,
+    val backgroundArgb: Int,
 )
 
 /**
@@ -159,34 +164,48 @@ data class DemuxedAnimatedWebp(
  */
 fun demuxAnimatedWebp(webp: ByteArray): DemuxedAnimatedWebp? {
     if (!isAnimatedWebp(webp) || webp.size < 30) return null
+    val riffSize = readLe32(webp, 4)
+    if (riffSize !in 22..(webp.size - 8)) return null
+    val riffEnd = riffSize + 8
     val canvasW = readLe24(webp, 24) + 1
     val canvasH = readLe24(webp, 27) + 1
     val frames = mutableListOf<DemuxedWebpFrame>()
+    var backgroundArgb = 0
     var pos = 12
-    while (pos + 8 <= webp.size) {
+    while (pos + 8 <= riffEnd) {
         val chunkSize = readLe32(webp, pos + 4)
         if (chunkSize < 0) return null
         val payloadStart = pos + 8
         val payloadEnd = payloadStart + chunkSize
-        if (payloadEnd > webp.size) return null
-        val paddedEnd = (payloadEnd + (chunkSize and 1)).coerceAtMost(webp.size)
-        if (matchesAscii(webp, pos, "ANMF") && chunkSize > 16) {
+        if (payloadEnd < 0 || payloadEnd > riffEnd) return null
+        val paddedEnd = payloadEnd + (chunkSize and 1)
+        if (matchesAscii(webp, pos, "ANIM")) {
+            if (chunkSize < 6) return null
+            backgroundArgb = readLe32(webp, payloadStart)
+        } else if (matchesAscii(webp, pos, "ANMF")) {
+            if (chunkSize <= 16) return null
             val fx = readLe24(webp, payloadStart) shl 1
             val fy = readLe24(webp, payloadStart + 3) shl 1
             val fw = readLe24(webp, payloadStart + 6) + 1
             val fh = readLe24(webp, payloadStart + 9) + 1
+            if (fx + fw > canvasW || fy + fh > canvasH) return null
             val dur = readLe24(webp, payloadStart + 12)
+            val flags = webp[payloadStart + 15].toInt()
             val subData = webp.copyOfRange(payloadStart + 16, payloadEnd)
             val wrapped = wrapSingleFrameWebp(subData, fw, fh)
-            frames += DemuxedWebpFrame(fx, fy, fw, fh, dur.coerceAtLeast(20), wrapped)
+            frames += DemuxedWebpFrame(
+                fx, fy, fw, fh, dur, wrapped,
+                blend = flags and 2 == 0,
+                disposeToBackground = flags and 1 != 0,
+            )
         }
         pos = paddedEnd
     }
-    return if (frames.isEmpty()) null else DemuxedAnimatedWebp(canvasW, canvasH, frames)
+    return if (frames.isEmpty()) null else DemuxedAnimatedWebp(canvasW, canvasH, frames, backgroundArgb)
 }
 
 private fun wrapSingleFrameWebp(chunks: ByteArray, width: Int, height: Int): ByteArray {
-    val hasAlph = chunks.size >= 4 && matchesAscii(chunks, 0, "ALPH")
+    val hasAlph = matchesAscii(chunks, 0, "ALPH")
     val body = ByteArrayOutputStream(chunks.size + 32)
     body.writeAscii("WEBP")
     if (hasAlph) {
@@ -201,12 +220,7 @@ private fun wrapSingleFrameWebp(chunks: ByteArray, width: Int, height: Int): Byt
     }
     body.write(chunks)
     if ((chunks.size and 1) != 0) body.write(0)
-    val bodyBytes = body.toByteArray()
-    val riff = ByteArrayOutputStream(bodyBytes.size + 8)
-    riff.writeAscii("RIFF")
-    riff.writeLe32(bodyBytes.size)
-    riff.write(bodyBytes)
-    return riff.toByteArray()
+    return body.toRiff()
 }
 
 /**
@@ -228,7 +242,6 @@ fun encodeAnimatedWebpRgbaWithin(
         val first = encodeWithTier(rgbaFrames, canvasWidth, canvasHeight, frameDurationMs, tiers[0])
         if (first != null && first.size <= maxBytes) return first
 
-        var last = first
         val startIndex = if (first != null && tiers.size > 2) {
             val ratio = maxBytes.toFloat() / first.size.toFloat()
             when {
@@ -242,7 +255,6 @@ fun encodeAnimatedWebpRgbaWithin(
         }
         for (i in startIndex until tiers.size) {
             val encoded = encodeWithTier(rgbaFrames, canvasWidth, canvasHeight, frameDurationMs, tiers[i]) ?: continue
-            last = encoded
             if (encoded.size <= maxBytes) return encoded
         }
         if (rgbaFrames.size >= 12) {
@@ -250,23 +262,15 @@ fun encodeAnimatedWebpRgbaWithin(
             val doubledDuration = frameDurationMs * 2
             for (tier in NATIVE_DECIMATED_TIERS) {
                 val encoded = encodeWithTier(decimated, canvasWidth, canvasHeight, doubledDuration, tier) ?: continue
-                last = encoded
                 if (encoded.size <= maxBytes) return encoded
             }
         }
-        return last
+        return null
     }
 
     val bitmaps = rgbaFrames.map { raw ->
         val argb = IntArray(canvasWidth * canvasHeight)
-        for (i in argb.indices) {
-            val o = i * 4
-            val r = raw[o].toInt() and 0xFF
-            val g = raw[o + 1].toInt() and 0xFF
-            val b = raw[o + 2].toInt() and 0xFF
-            val a = raw[o + 3].toInt() and 0xFF
-            argb[i] = (a shl 24) or (r shl 16) or (g shl 8) or b
-        }
+        rgbaBytesToArgbInts(raw, argb)
         Bitmap.createBitmap(argb, canvasWidth, canvasHeight, Bitmap.Config.ARGB_8888)
     }
     return try {
@@ -312,21 +316,14 @@ fun encodeAnimatedWebpWithin(
         val sub = if (!modified && rect.x == 0 && rect.y == 0 && rect.width == canvasWidth && rect.height == canvasHeight) {
             bmp
         } else {
-            val subPx = IntArray(rect.width * rect.height)
-            for (row in 0 until rect.height) {
-                pixels.copyInto(
-                    subPx,
-                    destinationOffset = row * rect.width,
-                    startIndex = (rect.y + row) * canvasWidth + rect.x,
-                    endIndex = (rect.y + row) * canvasWidth + rect.x + rect.width,
-                )
-            }
-            Bitmap.createBitmap(subPx, rect.width, rect.height, Bitmap.Config.ARGB_8888)
+            Bitmap.createBitmap(
+                pixels, rect.y * canvasWidth + rect.x, canvasWidth,
+                rect.width, rect.height, Bitmap.Config.ARGB_8888,
+            )
         }
         rect to sub
     }
     return try {
-        var last: ByteArray? = null
         val scratch = ByteArrayOutputStream()
         for (quality in ANIM_QUALITIES) {
             val encoded = ArrayList<AnimatedWebpFrame>(cropped.size)
@@ -348,10 +345,9 @@ fun encodeAnimatedWebpWithin(
             }
             if (!ok) continue
             val muxed = muxAnimatedWebp(canvasWidth, canvasHeight, encoded) ?: continue
-            last = muxed
             if (muxed.size <= maxBytes) return muxed
         }
-        last
+        null
     } finally {
         for ((index, pair) in cropped.withIndex()) {
             if (pair.second !== frames[index]) pair.second.recycle()
@@ -424,8 +420,9 @@ private fun readLe24(bytes: ByteArray, offset: Int): Int =
         ((bytes[offset + 1].toInt() and 0xFF) shl 8) or
         ((bytes[offset + 2].toInt() and 0xFF) shl 16)
 
-private fun matchesAscii(bytes: ByteArray, offset: Int, tag: String): Boolean {
-    if (offset + tag.length > bytes.size) return false
+/** Whether [bytes] contains the ASCII [tag] starting at [offset]. */
+internal fun matchesAscii(bytes: ByteArray, offset: Int, tag: String): Boolean {
+    if (offset < 0 || offset > bytes.size - tag.length) return false
     for (i in tag.indices) {
         if (bytes[offset + i] != tag[i].code.toByte()) return false
     }

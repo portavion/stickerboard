@@ -115,6 +115,7 @@ class ShopSession private constructor(
     var thumbnails: Map<StickerFx, Bitmap> by mutableStateOf(emptyMap())
         private set
 
+    private var decodeJob: Job? = null
     private var previewJob: Job? = null
     private val baker = FxBaker()
 
@@ -125,32 +126,33 @@ class ShopSession private constructor(
 
     /** Previews every animation on [sticker]. Does nothing when its file can't be read. */
     fun pickPreviewSticker(sticker: Sticker) {
+        decodeJob?.cancel()
         if (sticker == activePreviewSticker) return
-        previewJob?.cancel()
-        previewJob = scope.launch(Dispatchers.Main.immediate) {
-            val bitmap = withContext(Dispatchers.IO) { StickerStore.decode(sticker.sent, PREVIEW_PX) }
-            if (bitmap != null) {
-                activePreviewSticker = sticker
-                activePreviewBitmap = bitmap
-                thumbnails = emptyMap()
-            }
-            bakeMissingThumbnails()
+        decodeJob = scope.launch(Dispatchers.Main.immediate) {
+            val bitmap = withContext(Dispatchers.IO) { StickerStore.decode(sticker.sent, PREVIEW_PX) } ?: return@launch
+            previewJob?.cancel()
+            activePreviewSticker = sticker
+            activePreviewBitmap = bitmap
+            thumbnails = emptyMap()
+            previewJob = bakeThumbnails()
         }
     }
 
     /** Stops baking and frees the GPU. */
     fun cancel() {
+        decodeJob?.cancel()
         previewJob?.cancel()
         scopeEnd.dispose()
         releaseBaker()
     }
 
-    private suspend fun bakeMissingThumbnails() {
-        for (fx in FxCatalog.products.map { it.fx } - thumbnails.keys) {
+    private fun bakeThumbnails() = scope.launch(Dispatchers.Main.immediate) {
+        val source = activePreviewBitmap
+        for (product in FxCatalog.products) {
             val still = withContext(bakeDispatcher) {
-                baker.bakePreviewFrame(activePreviewBitmap, fx, THUMBNAIL_PX, THUMBNAIL_LOOP_T)
+                baker.bakePreviewFrame(source, product.fx, THUMBNAIL_PX, THUMBNAIL_LOOP_T)
             } ?: continue
-            thumbnails = thumbnails + (fx to still)
+            thumbnails = thumbnails + (product.fx to still)
         }
     }
 
@@ -176,7 +178,7 @@ class ShopSession private constructor(
                 StickerStore.decode(sticker.sent, PREVIEW_PX)?.let { sticker to it }
             }
             val session = ShopSession(offered, first?.first, first?.second ?: mascotBitmap(PREVIEW_PX), initialSheet, scope)
-            session.previewJob = scope.launch(Dispatchers.Main.immediate) { session.bakeMissingThumbnails() }
+            session.previewJob = session.bakeThumbnails()
             return session
         }
     }
@@ -573,7 +575,7 @@ private fun SingleCard(
     onTryInEditor: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    val pack = product.packId?.let(FxCatalog::pack)
+    val pack = FxCatalog.packFor(product.fx)
     Surface(
         onClick = onOpen,
         shape = RoundedCornerShape(18.dp),
@@ -637,7 +639,7 @@ private fun SingleDetailSheet(
     onDismiss: () -> Unit,
 ) {
     val product = FxCatalog.product(fx) ?: return
-    val pack = product.packId?.let(FxCatalog::pack)
+    val pack = FxCatalog.packFor(fx)
     val unlocked = entitlements.isUnlocked(fx)
     DetailSheet(onDismiss) {
         SheetStage(preview, fx)
@@ -750,7 +752,6 @@ private fun SheetTitle(title: String, tag: @Composable () -> Unit) {
     }
 }
 
-/** [launchPrice] struck through, then Free. */
 @Composable
 private fun BetaPrice(launchPrice: String, color: Color) {
     val description = stringResource(R.string.shop_price_description, launchPrice)
