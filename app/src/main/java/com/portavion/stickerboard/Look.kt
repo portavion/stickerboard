@@ -95,9 +95,6 @@ class Raster(val width: Int, val height: Int, val argb: IntArray) {
 sealed interface Look {
     fun render(cut: Raster): Raster
 
-    /** Renders [cut] turned by [turn]. The cut turns first, so a drop shadow still falls downward. */
-    fun render(cut: Raster, turn: QuarterTurn): Raster = render(cut.rotate(turn))
-
     data object Cutout : Look {
         override fun render(cut: Raster): Raster = cut.cropToAlpha()
     }
@@ -195,21 +192,16 @@ private fun srcOver(src: Int, dst: Int): Int {
     if (sa == 255) return src
     val da = dst ushr 24
     if (da == 0) return src
-    val inv = 255 - sa
-    val outA = sa + (da * inv + 127) / 255
-    if (outA == 0) return 0
-    val daInv = da * inv
-    val half = outA / 2
-    val sr = (src ushr 16) and 0xFF
-    val sg = (src ushr 8) and 0xFF
-    val sb = src and 0xFF
-    val dr = (dst ushr 16) and 0xFF
-    val dg = (dst ushr 8) and 0xFF
-    val db = dst and 0xFF
-    val r = (sr * sa + dr * daInv / 255 + half) / outA
-    val g = (sg * sa + dg * daInv / 255 + half) / outA
-    val b = (sb * sa + db * daInv / 255 + half) / outA
-    return (outA shl 24) or (r shl 16) or (g shl 8) or b
+    val srcWeight = sa * 255
+    val dstWeight = da * (255 - sa)
+    val weight = srcWeight + dstWeight
+    val outA = (weight + 127) / 255
+    fun channel(shift: Int): Int {
+        val s = (src ushr shift) and 0xFF
+        val d = (dst ushr shift) and 0xFF
+        return (s * srcWeight + d * dstWeight + weight / 2) / weight
+    }
+    return (outA shl 24) or (channel(16) shl 16) or (channel(8) shl 8) or channel(0)
 }
 
 internal fun squaredEuclideanDistanceTransform(canvas: IntArray, width: Int, height: Int): IntArray {

@@ -4,6 +4,8 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
 import java.io.ByteArrayOutputStream
 import kotlin.math.abs
@@ -47,6 +49,13 @@ object AnimatedGif {
         width: Int,
         height: Int,
         frameDurationMs: Int,
+    ): ByteArray = encodeArgbFrames(frames, width, height) { frameDurationMs }
+
+    private fun encodeArgbFrames(
+        frames: List<IntArray>,
+        width: Int,
+        height: Int,
+        durationMs: (Int) -> Int,
     ): ByteArray {
         require(frames.isNotEmpty() && width > 0 && height > 0)
 
@@ -72,7 +81,6 @@ object AnimatedGif {
         out.writeLe16(0)
         out.write(0)
 
-        val delayCs = ((frameDurationMs + 5) / 10).coerceIn(2, 65535)
         val n = width * height
 
         val visibility = frames.map { argb ->
@@ -90,9 +98,9 @@ object AnimatedGif {
         // Frame i can keep its pixels on canvas (disposal=1) only if frame i+1 never turns any
         // currently-visible canvas pixel back to transparent.
         val keepForNext = BooleanArray(frames.size)
-        for (i in 0 until frames.size - 1) {
+        for (i in frames.indices) {
             val curVis = visibility[i]
-            val nextVis = visibility[i + 1]
+            val nextVis = visibility[(i + 1) % frames.size]
             var clearsAny = false
             for (p in 0 until n) {
                 if (curVis[p] && !nextVis[p]) {
@@ -188,15 +196,17 @@ object AnimatedGif {
                     val chosenRgb = paletteRgb[idx]
                     if (preservePrev && canvasValid[p] && rgbClose(canvasRgb[p], chosenRgb)) {
                         frameIndices[p] = TRANSPARENT_INDEX.toByte()
+                        if (keepForNext[i]) continue
                     } else {
                         frameIndices[p] = idx.toByte()
                         canvasRgb[p] = chosenRgb
                         canvasValid[p] = true
-                        if (x < minX) minX = x
-                        if (x > maxX) maxX = x
-                        if (y < minY) minY = y
-                        if (y > maxY) maxY = y
                     }
+                    // GIF disposal 2 clears only the encoded rectangle, including unchanged pixels.
+                    if (x < minX) minX = x
+                    if (x > maxX) maxX = x
+                    if (y < minY) minY = y
+                    if (y > maxY) maxY = y
                 }
             }
 
@@ -216,14 +226,12 @@ object AnimatedGif {
                 )
             }
 
-            // Graphic Control Extension: disposal=1 (leave) if next frame preserves canvas or this
-            // frame is a 1x1 transparent no-op, else disposal=2 (restore to background); transparent flag=1.
-            val gceFlags = if (keepForNext[i] || maxX < 0) 0x05 else 0x09
+            val gceFlags = if (keepForNext[i]) 0x05 else 0x09
             out.write(0x21)
             out.write(0xF9)
             out.write(4)
             out.write(gceFlags)
-            out.writeLe16(delayCs)
+            out.writeLe16(((durationMs(i) + 5) / 10).coerceIn(2, 65535))
             out.write(TRANSPARENT_INDEX)
             out.write(0)
 
@@ -243,45 +251,6 @@ object AnimatedGif {
         return out.toByteArray()
     }
 
-    /** Encodes Android [Bitmap] frames, scaling down to [maxDim] when larger. */
-    fun encodeBitmaps(
-        frames: List<Bitmap>,
-        frameDurationMs: Int,
-        maxDim: Int = GIF_MAX_DIM,
-    ): ByteArray? {
-        if (frames.isEmpty()) return null
-        val srcW = frames.first().width
-        val srcH = frames.first().height
-        val longest = maxOf(srcW, srcH)
-        val scale = if (longest <= maxDim) 1f else maxDim.toFloat() / longest
-        val dstW = (srcW * scale).roundToInt().coerceAtLeast(1)
-        val dstH = (srcH * scale).roundToInt().coerceAtLeast(1)
-
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-        val scratch = if (dstW != srcW || dstH != srcH) {
-            Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888)
-        } else {
-            null
-        }
-        val scratchCanvas = scratch?.let { Canvas(it) }
-        val dstRect = Rect(0, 0, dstW, dstH)
-        return try {
-            val argbFrames = frames.map { bmp ->
-                val src = if (scratch != null && scratchCanvas != null) {
-                    scratch.eraseColor(0)
-                    scratchCanvas.drawBitmap(bmp, null, dstRect, paint)
-                    scratch
-                } else {
-                    bmp
-                }
-                IntArray(dstW * dstH).also { src.getPixels(it, 0, dstW, 0, 0, dstW, dstH) }
-            }
-            encodeArgbFrames(argbFrames, dstW, dstH, frameDurationMs)
-        } finally {
-            scratch?.recycle()
-        }
-    }
-
     /**
      * Transcodes a stored animated WebP byte array into a looping GIF89a byte array using
      * [demuxAnimatedWebp] and [BitmapFactory].
@@ -296,7 +265,13 @@ object AnimatedGif {
         val dstH = (canvasH * scale).roundToInt().coerceAtLeast(1)
 
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        val replace = PorterDuffXfermode(PorterDuff.Mode.SRC)
+        val background = Paint().apply {
+            color = demuxed.backgroundArgb
+            xfermode = replace
+        }
         val frameCanvasBmp = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888)
+        frameCanvasBmp.eraseColor(demuxed.backgroundArgb)
         val canvas = Canvas(frameCanvasBmp)
         val argbFrames = ArrayList<IntArray>(demuxed.frames.size)
         return try {
@@ -305,24 +280,25 @@ object AnimatedGif {
                     frame.singleFrameWebp,
                     0,
                     frame.singleFrameWebp.size,
-                ) ?: continue
+                ) ?: return null
                 try {
-                    frameCanvasBmp.eraseColor(0)
+                    if (decoded.width != frame.width || decoded.height != frame.height) return null
                     val left = (frame.x * scale).roundToInt()
                     val top = (frame.y * scale).roundToInt()
                     val right = ((frame.x + frame.width) * scale).roundToInt().coerceAtLeast(left + 1)
                     val bottom = ((frame.y + frame.height) * scale).roundToInt().coerceAtLeast(top + 1)
-                    canvas.drawBitmap(decoded, null, Rect(left, top, right, bottom), paint)
+                    val rect = Rect(left, top, right, bottom)
+                    paint.xfermode = if (frame.blend) null else replace
+                    canvas.drawBitmap(decoded, null, rect, paint)
                     argbFrames += IntArray(dstW * dstH).also {
                         frameCanvasBmp.getPixels(it, 0, dstW, 0, 0, dstW, dstH)
                     }
+                    if (frame.disposeToBackground) canvas.drawRect(rect, background)
                 } finally {
                     decoded.recycle()
                 }
             }
-            if (argbFrames.isEmpty()) return null
-            val durationMs = demuxed.frames.first().durationMs
-            encodeArgbFrames(argbFrames, dstW, dstH, durationMs)
+            encodeArgbFrames(argbFrames, dstW, dstH) { demuxed.frames[it].durationMs }
         } finally {
             frameCanvasBmp.recycle()
         }
@@ -476,7 +452,6 @@ object AnimatedGif {
             var rSum = 0L
             var gSum = 0L
             var bSum = 0L
-            var wSum = 0L
             for (i in start until end) {
                 val k = keys[i]
                 val w = hist[k].toLong()
@@ -484,12 +459,10 @@ object AnimatedGif {
                 rSum += ((rgb ushr 16) and 0xFF) * w
                 gSum += ((rgb ushr 8) and 0xFF) * w
                 bSum += (rgb and 0xFF) * w
-                wSum += w
             }
-            if (wSum == 0L) return 0
-            val r = (rSum / wSum).toInt().coerceIn(0, 255)
-            val g = (gSum / wSum).toInt().coerceIn(0, 255)
-            val b = (bSum / wSum).toInt().coerceIn(0, 255)
+            val r = (rSum / weight).toInt()
+            val g = (gSum / weight).toInt()
+            val b = (bSum / weight).toInt()
             return (r shl 16) or (g shl 8) or b
         }
     }

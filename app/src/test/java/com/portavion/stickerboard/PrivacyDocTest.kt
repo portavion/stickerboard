@@ -10,9 +10,7 @@ class PrivacyDocTest {
     @Test
     fun generatedFilesMatchTheDocument() {
         val html = stickerboardPolicy.toHtml()
-        val checklist = stickerboardPolicy.toConsoleChecklist(
-            Footprint.observe(manifestFile(), javaClass.classLoader!!)
-        )
+        val checklist = stickerboardPolicy.toConsoleChecklist(javaClass.classLoader!!)
         val htmlFile = File(repoRoot(), "docs/privacy/index.html")
         val checklistFile = File(repoRoot(), "docs/privacy/play-data-safety.md")
         if (System.getProperty("privacy.write") == "1") {
@@ -33,8 +31,6 @@ class PrivacyDocTest {
         assertTrue(html.contains("portalier.g@gmail.com"))
         assertFalse(html.contains("guillaume@podaris.com"))
         assertFalse(checklist.contains("guillaume@podaris.com"))
-        assertFalse(htmlFile.readText().contains("guillaume@podaris.com"))
-        assertFalse(checklistFile.readText().contains("guillaume@podaris.com"))
     }
 
     @Test

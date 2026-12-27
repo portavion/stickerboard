@@ -11,6 +11,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -56,7 +57,7 @@ class StickerDeliveryDeviceTest {
             waBitmap.recycle()
 
             val waUri = store.contentUri(context, waFile)
-            assertTrue("Signal requires 'sticker' in URI: $waUri", waUri.toString().contains("sticker"))
+            assertEquals("stickers-cache", waUri.pathSegments.first())
             assertEquals(MIME_WASTICKER, context.contentResolver.getType(waUri))
             assertArrayEquals(arrayOf(MIME_WASTICKER), context.contentResolver.getStreamTypes(waUri, "image/*"))
             assertArrayEquals(arrayOf(MIME_WASTICKER), context.contentResolver.getStreamTypes(waUri, MIME_WASTICKER))
@@ -67,7 +68,7 @@ class StickerDeliveryDeviceTest {
             assertEquals("webp", sqFile.extension)
             assertTrue("Messenger requires VP8X with alpha (not bare VP8L)", isStaticExtendedAlphaWebp(sqFile.readBytes()))
             val sqUri = store.contentUri(context, sqFile)
-            assertTrue(sqUri.toString().contains("sticker"))
+            assertEquals("stickers-cache", sqUri.pathSegments.first())
             assertEquals(MIME_WEBP, context.contentResolver.getType(sqUri))
             assertArrayEquals(arrayOf(MIME_WEBP), context.contentResolver.getStreamTypes(sqUri, MIME_WEBP))
 
@@ -87,6 +88,8 @@ class StickerDeliveryDeviceTest {
             val dualUri = StickerFileProvider.registerAlternate(store.contentUri(context, gifFile), gifFile, sqFile)
             assertEquals(MIME_GIF, context.contentResolver.getType(dualUri))
             assertArrayEquals(arrayOf(MIME_GIF), context.contentResolver.getStreamTypes(dualUri, "image/*"))
+            val otherUri = waUri.buildUpon().encodedQuery(dualUri.encodedQuery).build()
+            assertArrayEquals(waFile.readBytes(), context.contentResolver.openInputStream(otherUri)!!.use { it.readBytes() })
             val firstRead = context.contentResolver.openInputStream(dualUri)!!.use { it.readBytes() }
             val secondRead = context.contentResolver.openInputStream(dualUri)!!.use { it.readBytes() }
             val thirdRead = context.contentResolver.openInputStream(dualUri)!!.use { it.readBytes() }
@@ -131,6 +134,7 @@ class StickerDeliveryDeviceTest {
     @Test
     fun fitWebpDoesNotUpscaleSmallStickers() {
         val small = Bitmap.createBitmap(200, 120, Bitmap.Config.ARGB_8888)
+        assertNull(compressWebpWithin(small, maxBytes = 1))
         val rendered = renderForVariant(small, DeliveryVariant.FitWebp512)
         assertEquals(200, rendered.width)
         assertEquals(120, rendered.height)
@@ -187,12 +191,14 @@ class StickerDeliveryDeviceTest {
         tmpPng.delete()
         val baker = FxBaker()
         try {
-            // Verify decode() no longer halves a 560px image to 280px when maxPx = 512.
             val decoded = StickerStore.decode(imported.sent, maxPx = STICKER_SIZE_PX)!!
             assertEquals(560, decoded.width)
-            decoded.recycle()
-
-            for (fx in listOf(StickerFx.Hellfire, StickerFx.Polychrome, StickerFx.Kirakira, StickerFx.SadRain)) {
+            for (fx in StickerFx.effects) {
+                val frames = baker.bakeRgbaFrames(decoded, fx, size = 128, frameCount = 4)!!
+                assertTrue("${fx.id} has no visible pixels", frames.all { frame ->
+                    (3 until frame.size step 4).any { frame[it] != 0.toByte() }
+                })
+                assertTrue("${fx.id} has no motion", frames.drop(1).any { !it.contentEquals(frames.first()) })
                 val waFile = store.prepareFxDelivery(imported, fx, FxDeliveryKind.WhatsAppAnimatedWebp, baker)
                 assertNotNull("WhatsApp WebP bake failed for ${fx.id}", waFile)
                 waFile!!
@@ -218,6 +224,7 @@ class StickerDeliveryDeviceTest {
                     "fx=${fx.id} wa=${waFile.length()}B hq=${hqFile.length()}B gif=${gifFile.length()}B",
                 )
             }
+            decoded.recycle()
         } finally {
             baker.release()
             store.delete(imported)

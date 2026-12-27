@@ -4,19 +4,21 @@ https://sticker.portavion.net/privacy/
 
 ## Answers
 
-- Data collected: none. Data shared: none.
-- Encryption in transit: not applicable, there is no transit.
-- Data deletion request: not applicable, nothing leaves your phone.
-- Independent security review: no.
+- The developer collects and shares no personal data through stickerboard. You choose when to share stickers or export backups.
+- Encryption in transit does not apply because stickerboard sends no data to the developer.
+- There is no account or server data to delete. You can delete your stickers and backups yourself.
+- stickerboard has not had an independent security review.
 
-## SDKs present
+These checks cover only the listed SDK markers on the unit test classpath.
+
+## SDK markers present
 
 - none
 
-## SDKs absent
+## SDK markers absent
 
-- not in this APK. ML Kit subject segmentation runs on the device. Play services may download the model. stickerboard uploads nothing.
-- not in this APK. Firebase Analytics collects app interaction and device identifiers.
-- not in this APK. Crashlytics collects crash logs and device identifiers.
-- not in this APK. Play Billing handles purchases. Google processes payment data.
-- not in this APK. AdMob collects advertising identifiers.
+- not detected. ML Kit subject segmentation runs on the device. Play services may download the model. stickerboard uploads nothing.
+- not detected. Firebase Analytics collects app interaction and device identifiers.
+- not detected. Crashlytics collects crash logs and device identifiers.
+- not detected. Play Billing handles purchases. Google processes payment data.
+- not detected. AdMob collects advertising identifiers.

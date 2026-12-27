@@ -55,7 +55,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
-import java.io.File
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
@@ -71,34 +70,15 @@ internal data class PolicyDoc(
     val effective: LocalDate,
     val webCopy: String,
     val contact: String,
-    val dataSafety: DataSafety,
-    val body: List<Section>,
-) {
-    val sections: List<Section> get() = body + dataSafety.asSection()
-}
+    val sections: List<Section>,
+)
 
-internal data object CollectedNothing
-internal data object TransitNone
-internal data object DeletionUninstallOnly
-
-internal data class DataSafety(
-    val collected: CollectedNothing = CollectedNothing,
-    val transit: TransitNone = TransitNone,
-    val independentSecurityReview: Boolean = false,
-    val deletion: DeletionUninstallOnly = DeletionUninstallOnly,
-) {
-    fun asSection(): Section = Section(
-        "What Google Play shows",
-        listOf(Block.Bullets(consoleAnswers())),
-    )
-
-    fun consoleAnswers(): List<String> = listOf(
-        "Data collected: none. Data shared: none.",
-        "Encryption in transit: not applicable, there is no transit.",
-        "Data deletion request: not applicable, nothing leaves your phone.",
-        "Independent security review: ${if (independentSecurityReview) "yes" else "no"}.",
-    )
-}
+private val dataSafetyAnswers = listOf(
+    "The developer collects and shares no personal data through stickerboard. You choose when to share stickers or export backups.",
+    "Encryption in transit does not apply because stickerboard sends no data to the developer.",
+    "There is no account or server data to delete. You can delete your stickers and backups yourself.",
+    "stickerboard has not had an independent security review.",
+)
 
 internal enum class Sdk(val marker: String, val disclosure: String) {
     MlKitSubjectSegmentation(
@@ -120,47 +100,32 @@ internal enum class Sdk(val marker: String, val disclosure: String) {
     AdMob(
         "com.google.android.gms.ads.MobileAds",
         "AdMob collects advertising identifiers.",
-    ),
-}
+    );
 
-internal data class Footprint(val permissions: Set<String>, val present: Set<Sdk>) {
-    val absent: Set<Sdk> get() = Sdk.entries.toSet() - present
-
-    companion object {
-        private val permissionName = Regex("""<uses-permission\b[^>]*android:name="([^"]+)"""")
-
-        fun observe(manifest: File, classpath: ClassLoader): Footprint {
-            val permissions = permissionName.findAll(manifest.readText())
-                .map { it.groupValues[1] }
-                .toSet()
-            val present = Sdk.entries.filter { sdk ->
-                try {
-                    Class.forName(sdk.marker, false, classpath)
-                    true
-                } catch (_: ClassNotFoundException) {
-                    false
-                }
-            }.toSet()
-            return Footprint(permissions, present)
+    /** Checks whether [classpath] can load this SDK's marker without initializing it. */
+    fun isPresent(classpath: ClassLoader): Boolean =
+        try {
+            Class.forName(marker, false, classpath)
+            true
+        } catch (_: ClassNotFoundException) {
+            false
         }
-    }
 }
 
 internal val stickerboardPolicy = PolicyDoc(
-    effective = LocalDate.of(2026, 9, 9),
+    effective = LocalDate.of(2026, 12, 27),
     webCopy = "https://sticker.portavion.net/privacy/",
     contact = "portalier.g@gmail.com",
-    dataSafety = DataSafety(),
-    body = listOf(
+    sections = listOf(
         Section(
             "The short version",
             listOf(
                 Block.Bullets(
                     listOf(
-                        "stickerboard has no account, no servers, and no analytics. It asks for no Android permissions at all.",
-                        "Your stickers stay in stickerboard's private storage on your phone.",
-                        "Sending a sticker hands that one image to the chat app you chose, and nowhere else.",
-                        "Uninstalling deletes every sticker.",
+                        "stickerboard has no accounts or analytics and needs no internet or photo library permission.",
+                        "Your sticker library lives in private storage on your phone.",
+                        "Send and Copy can give the current app access to the selected sticker. Copy also puts it on the clipboard.",
+                        "Uninstalling removes your library. Exported backups and copies saved by other apps remain.",
                     )
                 )
             ),
@@ -168,8 +133,8 @@ internal val stickerboardPolicy = PolicyDoc(
         Section(
             "Where your stickers live",
             listOf(
-                Block.Para("Your stickers live in a folder only stickerboard can open."),
-                Block.Para("Android backup is off, so stickers are not copied into a cloud backup."),
+                Block.Para("stickerboard stores your stickers, edits, favourites and recent selections on your phone. Android cloud backup is off for this app."),
+                Block.Para("The only permission stickerboard requests is a signature permission that AndroidX uses to protect internal messages. It gives no access to your photos or other personal data."),
             ),
         ),
         Section(
@@ -181,35 +146,31 @@ internal val stickerboardPolicy = PolicyDoc(
             ),
         ),
         Section(
-            "Sending a sticker",
+            "Sending and copying stickers",
             listOf(
-                Block.Para("Tapping a sticker gives the chat app temporary read access to that one image file, through Android's file-sharing mechanism."),
-                Block.Para("stickerboard does not upload it anywhere. What the chat app does with it afterwards is that app's business and its own privacy policy."),
-                Block.Para("If the chat app cannot take a sticker directly, stickerboard falls back to the clipboard."),
-                Block.Para("A clipboard entry can be read by whichever app you paste into next, and on some Android versions by the system clipboard UI."),
-                Block.Para("That is one sticker at a time, and only when you tapped send."),
+                Block.Para("When you send a sticker, the keyboard gives the current app read access to that image. If the app cannot accept it directly, the keyboard puts it on the clipboard."),
+                Block.Para("Tapping Copy puts the sticker on the clipboard and can give the current app read access even if you never tap Send or paste it."),
+                Block.Para("Android may show a clipboard preview. Apps that receive a sticker can save or share their own copies under their privacy policies."),
             ),
         ),
         Section(
             "Backing up to a zip",
             listOf(
-                Block.Para("Export writes a zip to the location you chose in the system file picker. That can be Downloads, Drive, a USB stick, or whatever you picked."),
-                Block.Para("Once it is there, stickerboard has no say over it. Its privacy is your file manager's or your cloud provider's."),
-                Block.Para("Import reads a zip you choose. stickerboard never writes to shared storage on its own."),
+                Block.Para("Export saves a zip file to the location you choose. If you choose a cloud service, that provider can store the backup online under its own privacy policy."),
+                Block.Para("Import reads the zip file you select and leaves that backup in place."),
             ),
         ),
         Section(
             "The cutout tool",
             listOf(
-                Block.Para("Cutouts run completely offline on your device using a bundled open-source segmentation model."),
-                Block.Para("Nothing is downloaded at runtime and your image is never sent anywhere. The pixels go from stickerboard's folder to on-device code and back."),
+                Block.Para("Cutouts run offline on your phone. The app includes the BiRefNet-lite model and uses LiteRT to process your image locally."),
             ),
         ),
         Section(
             "Deleting your stickers",
             listOf(
                 Block.Para("Long-press a sticker in the library to select one or more, then tap Delete."),
-                Block.Para("Delete all of them by uninstalling stickerboard. There is no copy anywhere else."),
+                Block.Para("Uninstalling stickerboard removes its private files. Delete exported backups separately where you saved them. Other apps may still have copies of stickers you shared."),
             ),
         ),
         Section(
@@ -230,6 +191,7 @@ internal val stickerboardPolicy = PolicyDoc(
                 Block.Para("portalier.g@gmail.com"),
             ),
         ),
+        Section("What Google Play shows", listOf(Block.Bullets(dataSafetyAnswers))),
     ),
 )
 
@@ -281,38 +243,23 @@ private fun PolicyDoc.paraHtml(text: String): String {
     }
 }
 
-internal fun PolicyDoc.toConsoleChecklist(footprint: Footprint): String = buildString {
+/** Renders the Play answers and the optional SDK markers detected on the unit test classpath. */
+internal fun PolicyDoc.toConsoleChecklist(classpath: ClassLoader): String = buildString {
     append("# Play Data safety\n\n")
     append(webCopy)
-    append("\n\n")
-    append("## Answers\n\n")
-    dataSafety.consoleAnswers().forEach { line ->
-        append("- ")
-        append(line)
-        append('\n')
+    append("\n\n## Answers\n\n")
+    dataSafetyAnswers.forEach { append("- $it\n") }
+
+    fun sdkList(heading: String, sdks: List<Sdk>, prefix: String = "") {
+        append("\n## $heading\n\n")
+        if (sdks.isEmpty()) append("- none\n")
+        sdks.forEach { append("- $prefix${it.disclosure}\n") }
     }
-    append("\n## SDKs present\n\n")
-    val present = Sdk.entries.filter { it in footprint.present }
-    if (present.isEmpty()) {
-        append("- none\n")
-    } else {
-        present.forEach { sdk ->
-            append("- ")
-            append(sdk.disclosure)
-            append('\n')
-        }
-    }
-    append("\n## SDKs absent\n\n")
-    val absent = Sdk.entries.filter { it in footprint.absent }
-    if (absent.isEmpty()) {
-        append("- none\n")
-    } else {
-        absent.forEach { sdk ->
-            append("- not in this APK. ")
-            append(sdk.disclosure)
-            append('\n')
-        }
-    }
+
+    val (present, absent) = Sdk.entries.partition { it.isPresent(classpath) }
+    append("\nThese checks cover only the listed SDK markers on the unit test classpath.\n")
+    sdkList("SDK markers present", present)
+    sdkList("SDK markers absent", absent, "not detected. ")
 }
 
 private fun String.escapeHtml(): String = buildString(length) {

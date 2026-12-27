@@ -23,7 +23,7 @@ class FxStoreTest {
     @Test
     fun theShopListsEveryAnimationOnceWithItsPack() {
         assertEquals(StickerFx.effects.toSet(), FxCatalog.products.map { it.fx }.toSet())
-        assertEquals(FxCatalog.products.size, FxCatalog.products.distinctBy { it.sku }.size)
+        assertEquals(FxCatalog.products.size, FxCatalog.products.distinctBy { it.fx.id }.size)
         assertEquals(
             mapOf(
                 StickerFx.Polychrome to "arcade",
@@ -33,7 +33,7 @@ class FxStoreTest {
                 StickerFx.SadRain to "mood",
                 StickerFx.Intensifies to null,
             ),
-            FxCatalog.storeProducts.associate { it.fx to it.packId },
+            FxCatalog.storeProducts.associate { it.fx to FxCatalog.packFor(it.fx)?.id },
         )
         assertEquals(arcade, FxCatalog.packFor(StickerFx.Glitch))
         assertNull(FxCatalog.packFor(StickerFx.Intensifies))
@@ -78,7 +78,7 @@ class FxStoreTest {
     fun theDropBannerLeadsToTheArcadePack() {
         val banner = fresh.activeBanner()!!
         assertEquals("drop_arcade_pack", banner.id)
-        assertEquals(BannerTarget.Pack("arcade"), banner.target)
+        assertEquals("arcade", banner.packId)
     }
 
     @Test

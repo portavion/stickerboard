@@ -14,14 +14,10 @@
     <color name="sb_muted">#9C9FB8</color>
     <color name="sb_outline">#6F7290</color>
     <color name="sb_line">#2C2F45</color>
-    <color name="sb_highlight">#FFD84D</color>
-    <color name="sb_on_highlight">#16172A</color>
     <color name="sb_error">#FF7A70</color>
     <color name="sb_on_error">#2A0705</color>
     <color name="sb_inverse_surface">#E6E8F4</color>
     <color name="sb_inverse_on_surface">#16172A</color>
     <color name="sb_inverse_accent">#2F4BFF</color>
     <color name="sb_keyboard">#181A29</color>
-    <color name="sb_wordmark_outline">#FFFFFF</color>
-    <color name="sb_wordmark_fill">#2F4BFF</color>
 </resources>

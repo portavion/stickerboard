@@ -2,13 +2,11 @@ package com.portavion.stickerboard
 
 /**
  * One [StickerFx] as the shop lists it. [priceLabel] is the launch price, shown struck through while
- * the beta is free. [packId] names the [FxPack] that also contains it, or null for a standalone single.
+ * the beta is free. [FxCatalog.packFor] finds the pack that contains it, if any.
  */
 data class FxProduct(
     val fx: StickerFx,
-    val sku: String,
     val priceLabel: String,
-    val packId: String?,
     val isStarter: Boolean,
     val isNew: Boolean,
     val descriptionRes: Int,
@@ -17,7 +15,6 @@ data class FxProduct(
 /** Several animations sold together. [retailPriceLabel] is what [items] cost bought one by one. */
 data class FxPack(
     val id: String,
-    val sku: String,
     val titleRes: Int,
     val taglineRes: Int,
     val items: List<StickerFx>,
@@ -30,19 +27,7 @@ data class FxPack(
     val gradientEnd: Long,
 )
 
-/** Where tapping an [AnnouncementBanner] leads. */
-sealed interface BannerTarget {
-    /** The detail sheet of the pack with [packId]. */
-    data class Pack(val packId: String) : BannerTarget
-
-    /** The detail sheet of one animation. */
-    data class Single(val fx: StickerFx) : BannerTarget
-
-    /** The shop with no sheet open. */
-    data object Shop : BannerTarget
-}
-
-/** A dismissible announcement on the library screen. */
+/** A dismissible announcement that opens the pack with [packId] from the library. */
 data class AnnouncementBanner(
     val id: String,
     val tagRes: Int,
@@ -50,7 +35,7 @@ data class AnnouncementBanner(
     val bodyRes: Int,
     val ctaRes: Int,
     val previewFx: StickerFx,
-    val target: BannerTarget,
+    val packId: String,
 )
 
 /** Which products the shop lists. */
@@ -73,7 +58,6 @@ object FxCatalog {
     val packs: List<FxPack> = listOf(
         FxPack(
             id = "arcade",
-            sku = "fx_pack_arcade",
             titleRes = R.string.shop_pack_arcade,
             taglineRes = R.string.shop_pack_arcade_tagline,
             items = listOf(StickerFx.Polychrome, StickerFx.Glitch, StickerFx.AcidMelt),
@@ -87,7 +71,6 @@ object FxCatalog {
         ),
         FxPack(
             id = "mood",
-            sku = "fx_pack_mood",
             titleRes = R.string.shop_pack_mood,
             taglineRes = R.string.shop_pack_mood_tagline,
             items = listOf(StickerFx.LoveCrush, StickerFx.SadRain),
@@ -125,7 +108,7 @@ object FxCatalog {
             bodyRes = R.string.shop_banner_arcade_body,
             ctaRes = R.string.shop_banner_try,
             previewFx = StickerFx.Polychrome,
-            target = BannerTarget.Pack("arcade"),
+            packId = "arcade",
         ),
     )
 
@@ -140,9 +123,7 @@ object FxCatalog {
 
     private fun starter(fx: StickerFx, descriptionRes: Int) = FxProduct(
         fx = fx,
-        sku = "fx_${fx.id}",
         priceLabel = "$0.00",
-        packId = null,
         isStarter = true,
         isNew = false,
         descriptionRes = descriptionRes,
@@ -150,9 +131,7 @@ object FxCatalog {
 
     private fun single(fx: StickerFx, descriptionRes: Int, isNew: Boolean = false) = FxProduct(
         fx = fx,
-        sku = "fx_${fx.id}",
         priceLabel = SINGLE_PRICE,
-        packId = packFor(fx)?.id,
         isStarter = false,
         isNew = isNew,
         descriptionRes = descriptionRes,
@@ -189,11 +168,7 @@ data class FxEntitlements(
 
     /** The first banner that isn't dismissed and still leads to something locked, or null. */
     fun activeBanner(): AnnouncementBanner? = FxCatalog.banners.firstOrNull { banner ->
-        banner.id !in dismissedBannerIds && when (val target = banner.target) {
-            is BannerTarget.Pack -> FxCatalog.pack(target.packId)?.let { !isPackUnlocked(it) } == true
-            is BannerTarget.Single -> !isUnlocked(target.fx)
-            BannerTarget.Shop -> true
-        }
+        banner.id !in dismissedBannerIds && FxCatalog.pack(banner.packId)?.let(::isPackUnlocked) == false
     }
 
     /** A fresh install's entitlements: only the starters, with every banner back. */

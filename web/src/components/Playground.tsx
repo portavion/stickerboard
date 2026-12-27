@@ -112,16 +112,6 @@ export default function Playground() {
     dispatch({ type: "settledLoose", id });
     if (peeling) node.getAnimations().forEach((animation) => animation.cancel());
   }
-  function lift(node: HTMLElement, up: boolean) {
-    if (!reduced() && chat().kind === "picking")
-      void run(
-        animate(
-          node,
-          { rotate: up ? -3 : 0, y: up ? -3 : 0, scale: 1 },
-          { duration: 0.12 },
-        ),
-      );
-  }
   function showKeys() {
     if (!reduced())
       void run(
@@ -177,7 +167,6 @@ export default function Playground() {
       await flight;
       copy.remove();
       tile.style.visibility = "";
-      tile.style.removeProperty("transform");
     }
     dispatch({ type: "sent" });
     stage.classList.remove("switching");
@@ -257,10 +246,6 @@ export default function Playground() {
                 {(id) => (
                   <button
                     aria-label={`Send ${id === "frog" ? "strawberry frog" : id} sticker`}
-                    onPointerEnter={(e) => lift(e.currentTarget, true)}
-                    onPointerLeave={(e) => lift(e.currentTarget, false)}
-                    onFocus={(e) => lift(e.currentTarget, true)}
-                    onBlur={(e) => lift(e.currentTarget, false)}
                     onClick={(e) => send(id, e.currentTarget)}
                   >
                     <Cutout id={id} />

@@ -1,7 +1,6 @@
 package com.portavion.stickerboard
 
 import java.io.File
-import java.io.FileNotFoundException
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.zip.Deflater
@@ -9,32 +8,25 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
-internal fun zipFiles(root: File, files: List<File>, out: OutputStream): Int {
-    var written = 0
+/** Writes every requested file relative to [root], propagating any read or write failure. */
+internal fun zipFiles(root: File, files: List<File>, out: OutputStream) {
     ZipOutputStream(out).apply { setLevel(Deflater.NO_COMPRESSION) }.use { zip ->
         for (file in files) {
-            if (!file.isFile) continue
-            val entry = ZipEntry(file.relativeTo(root).invariantSeparatorsPath)
-            val modified = file.lastModified()
-            if (modified >= 0) entry.time = modified
-            zip.putNextEntry(entry)
-            try {
-                file.inputStream().use { it.copyTo(zip) }
-            } catch (_: FileNotFoundException) {
+            file.inputStream().use { input ->
+                val entry = ZipEntry(file.relativeTo(root).invariantSeparatorsPath)
+                entry.time = file.lastModified()
+                zip.putNextEntry(entry)
+                input.copyTo(zip)
                 zip.closeEntry()
-                continue
             }
-            zip.closeEntry()
-            written++
         }
     }
-    return written
 }
 
-internal fun unzipInto(zip: InputStream, dir: File): Int {
+/** Extracts files under [dir], ignoring entries that would escape it. */
+internal fun unzipInto(zip: InputStream, dir: File) {
     dir.mkdirs()
     val canonicalDir = dir.canonicalFile
-    var written = 0
     ZipInputStream(zip).use { zin ->
         while (true) {
             val entry = zin.nextEntry ?: break
@@ -44,9 +36,7 @@ internal fun unzipInto(zip: InputStream, dir: File): Int {
             dest.parentFile?.mkdirs()
             dest.outputStream().use { zin.copyTo(it) }
             if (entry.time >= 0) dest.setLastModified(entry.time)
-            written++
             zin.closeEntry()
         }
     }
-    return written
 }

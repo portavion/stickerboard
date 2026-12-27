@@ -6,8 +6,8 @@ import android.os.ParcelFileDescriptor
 import android.util.Log
 import androidx.core.content.FileProvider
 import java.io.File
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Serves sticker files to chat apps via [FileProvider], reporting WhatsApp's private
@@ -17,8 +17,7 @@ import java.util.concurrent.atomic.AtomicLong
  */
 class StickerFileProvider : FileProvider() {
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor? {
-        val token = if (mode == "r") uri.getQueryParameter(ALTERNATE_PARAM) else null
-        val entry = token?.let { synchronized(alternates) { alternates[it] } }
+        val entry = if (mode == "r") synchronized(alternates) { alternates[uri] } else null
         if (entry != null) {
             val openIndex = entry.opens.getAndIncrement()
             val target = if (openIndex == 0) entry.primaryFile else entry.secondaryFile
@@ -56,9 +55,8 @@ class StickerFileProvider : FileProvider() {
     companion object {
         private const val ALTERNATE_PARAM = "sb_alt"
         private const val MAX_ALTERNATES = 16
-        private val nextToken = AtomicLong(1L)
-        private val alternates = object : LinkedHashMap<String, AlternateEntry>(MAX_ALTERNATES, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, AlternateEntry>?): Boolean =
+        private val alternates = object : LinkedHashMap<Uri, AlternateEntry>(MAX_ALTERNATES, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Uri, AlternateEntry>?): Boolean =
                 size > MAX_ALTERNATES
         }
 
@@ -67,11 +65,11 @@ class StickerFileProvider : FileProvider() {
          * [primaryFile] and subsequent reads serve [secondaryFile].
          */
         fun registerAlternate(primaryUri: Uri, primaryFile: File, secondaryFile: File): Uri {
-            val token = nextToken.getAndIncrement().toString()
+            val uri = primaryUri.buildUpon().appendQueryParameter(ALTERNATE_PARAM, UUID.randomUUID().toString()).build()
             synchronized(alternates) {
-                alternates[token] = AlternateEntry(primaryFile, secondaryFile)
+                alternates[uri] = AlternateEntry(primaryFile, secondaryFile)
             }
-            return primaryUri.buildUpon().appendQueryParameter(ALTERNATE_PARAM, token).build()
+            return uri
         }
     }
 }

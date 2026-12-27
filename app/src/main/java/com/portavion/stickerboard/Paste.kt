@@ -18,7 +18,6 @@ sealed interface PasteResult {
 fun pasteStickers(context: Context, store: StickerStore): PasteResult {
     val clip = context.getSystemService(ClipboardManager::class.java)?.primaryClip
         ?: return PasteResult.Empty
-    if (clip.itemCount == 0) return PasteResult.Empty
     val uris = (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri }.distinct()
     if (uris.isEmpty()) return PasteResult.Empty
     val saved = mutableListOf<Sticker>()

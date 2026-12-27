@@ -123,3 +123,11 @@ fun Wordmark(modifier: Modifier = Modifier, fontSize: TextUnit = 28.sp) {
         Text(text, style = style.copy(color = colorResource(R.color.sb_wordmark_fill)))
     }
 }
+
+/** Icon and label shared by the library and keyboard shelf tabs. */
+internal val Shelf.resources: Pair<Int, Int>
+    get() = when (this) {
+        Shelf.Favourites -> R.drawable.ic_shelf_favourites to R.string.shelf_favourites
+        Shelf.Recents -> R.drawable.ic_shelf_recents to R.string.shelf_recents
+        Shelf.Library -> R.drawable.ic_shelf_library to R.string.shelf_library
+    }

@@ -49,13 +49,13 @@ class Ranking private constructor(
 
     fun withoutPin(stem: String): Ranking = of(pins.filter { it != stem }, recents)
 
-    fun withPinMoved(stem: String, move: Move): Ranking {
+    /** Swaps adjacent visible favourites, preserving the positions of pins awaiting Undo. */
+    fun withPinMoved(stem: String, move: Move, hidden: Set<String> = emptySet()): Ranking {
         val i = pins.indexOf(stem)
         if (i < 0) return this
-        val j = when (move) {
-            Move.Earlier -> i - 1
-            Move.Later -> i + 1
-        }
+        val step = if (move == Move.Earlier) -1 else 1
+        var j = i + step
+        while (j in pins.indices && pins[j] in hidden) j += step
         if (j !in pins.indices) return this
         val next = pins.toMutableList()
         val other = next[j]

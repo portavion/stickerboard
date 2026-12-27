@@ -15,37 +15,33 @@ a{color:#06c}
 </head>
 <body>
 <h1>stickerboard privacy notice</h1>
-<p class="effective">Effective 2026-09-09</p>
+<p class="effective">Effective 2026-12-27</p>
 <h2>The short version</h2>
 <ul>
-<li>stickerboard has no account, no servers, and no analytics. It asks for no Android permissions at all.</li>
-<li>Your stickers stay in stickerboard's private storage on your phone.</li>
-<li>Sending a sticker hands that one image to the chat app you chose, and nowhere else.</li>
-<li>Uninstalling deletes every sticker.</li>
+<li>stickerboard has no accounts or analytics and needs no internet or photo library permission.</li>
+<li>Your sticker library lives in private storage on your phone.</li>
+<li>Send and Copy can give the current app access to the selected sticker. Copy also puts it on the clipboard.</li>
+<li>Uninstalling removes your library. Exported backups and copies saved by other apps remain.</li>
 </ul>
 <h2>Where your stickers live</h2>
-<p>Your stickers live in a folder only stickerboard can open.</p>
-<p>Android backup is off, so stickers are not copied into a cloud backup.</p>
+<p>stickerboard stores your stickers, edits, favourites and recent selections on your phone. Android cloud backup is off for this app.</p>
+<p>The only permission stickerboard requests is a signature permission that AndroidX uses to protect internal messages. It gives no access to your photos or other personal data.</p>
 <h2>Adding stickers</h2>
 <p>You add stickers with the photo picker, by sharing an image to stickerboard, or by pasting.</p>
 <p>Each path copies the image you picked into stickerboard's own folder. The original is untouched.</p>
 <p>stickerboard does not browse your gallery. The system picker hands over only what you selected. That is why there is no photo permission.</p>
-<h2>Sending a sticker</h2>
-<p>Tapping a sticker gives the chat app temporary read access to that one image file, through Android's file-sharing mechanism.</p>
-<p>stickerboard does not upload it anywhere. What the chat app does with it afterwards is that app's business and its own privacy policy.</p>
-<p>If the chat app cannot take a sticker directly, stickerboard falls back to the clipboard.</p>
-<p>A clipboard entry can be read by whichever app you paste into next, and on some Android versions by the system clipboard UI.</p>
-<p>That is one sticker at a time, and only when you tapped send.</p>
+<h2>Sending and copying stickers</h2>
+<p>When you send a sticker, the keyboard gives the current app read access to that image. If the app cannot accept it directly, the keyboard puts it on the clipboard.</p>
+<p>Tapping Copy puts the sticker on the clipboard and can give the current app read access even if you never tap Send or paste it.</p>
+<p>Android may show a clipboard preview. Apps that receive a sticker can save or share their own copies under their privacy policies.</p>
 <h2>Backing up to a zip</h2>
-<p>Export writes a zip to the location you chose in the system file picker. That can be Downloads, Drive, a USB stick, or whatever you picked.</p>
-<p>Once it is there, stickerboard has no say over it. Its privacy is your file manager's or your cloud provider's.</p>
-<p>Import reads a zip you choose. stickerboard never writes to shared storage on its own.</p>
+<p>Export saves a zip file to the location you choose. If you choose a cloud service, that provider can store the backup online under its own privacy policy.</p>
+<p>Import reads the zip file you select and leaves that backup in place.</p>
 <h2>The cutout tool</h2>
-<p>Cutouts run completely offline on your device using a bundled open-source segmentation model.</p>
-<p>Nothing is downloaded at runtime and your image is never sent anywhere. The pixels go from stickerboard's folder to on-device code and back.</p>
+<p>Cutouts run offline on your phone. The app includes the BiRefNet-lite model and uses LiteRT to process your image locally.</p>
 <h2>Deleting your stickers</h2>
 <p>Long-press a sticker in the library to select one or more, then tap Delete.</p>
-<p>Delete all of them by uninstalling stickerboard. There is no copy anywhere else.</p>
+<p>Uninstalling stickerboard removes its private files. Delete exported backups separately where you saved them. Other apps may still have copies of stickers you shared.</p>
 <h2>Children</h2>
 <p>stickerboard is not directed at children. It collects nothing from anyone, and it has no age-gated surface.</p>
 <h2>Changes to this notice</h2>
@@ -54,10 +50,10 @@ a{color:#06c}
 <p><a href="mailto:portalier.g@gmail.com">portalier.g@gmail.com</a></p>
 <h2>What Google Play shows</h2>
 <ul>
-<li>Data collected: none. Data shared: none.</li>
-<li>Encryption in transit: not applicable, there is no transit.</li>
-<li>Data deletion request: not applicable, nothing leaves your phone.</li>
-<li>Independent security review: no.</li>
+<li>The developer collects and shares no personal data through stickerboard. You choose when to share stickers or export backups.</li>
+<li>Encryption in transit does not apply because stickerboard sends no data to the developer.</li>
+<li>There is no account or server data to delete. You can delete your stickers and backups yourself.</li>
+<li>stickerboard has not had an independent security review.</li>
 </ul>
 <p class="canonical">Web copy: <a href="https://sticker.portavion.net/privacy/">https://sticker.portavion.net/privacy/</a></p>
 </body>

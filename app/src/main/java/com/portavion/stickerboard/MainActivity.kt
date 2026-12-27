@@ -51,8 +51,7 @@ class MainActivity : ComponentActivity() {
     private fun importShared(intent: Intent?) {
         val uris = sharedImageUris(intent)
         if (uris.isNullOrEmpty()) return
-        val added = uris.mapNotNull { (library.store.import(this, it) as? ImportResult.Saved)?.sticker }
-        library.reportAdded(lifecycleScope, added)
+        library.addImages(lifecycleScope, uris)
     }
 }
 

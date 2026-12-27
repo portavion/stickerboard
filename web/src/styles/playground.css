@@ -105,6 +105,14 @@
   width: 23cqw;
   height: 23cqw;
 }
+@media (prefers-reduced-motion: no-preference) {
+  .grid button {
+    transition: transform 0.12s ease-out;
+  }
+  .grid button:is(:hover, :focus-visible) {
+    transform: translateY(-3px) rotate(-3deg);
+  }
+}
 .grid > span {
   grid-column: 1/-1;
   color: var(--muted);
@@ -114,6 +122,8 @@
 .cutout {
   position: relative;
   pointer-events: none;
+  min-width: 0;
+  min-height: 0;
 }
 .flight {
   position: absolute;
@@ -246,10 +256,6 @@
     height: 84px;
     margin-top: -16px;
   }
-}
-.cutout {
-  min-width: 0;
-  min-height: 0;
 }
 .switching .keys {
   pointer-events: none;

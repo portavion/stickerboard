@@ -125,7 +125,6 @@ class StickerDeliveryTest {
                 listOf(DeliveryPlan(DeliveryVariant.TrimmedPng, MIME_PNG)),
                 plans,
             )
-            assertTrue(plans.none { it.mime == MIME_GIF })
         }
     }
 
@@ -282,22 +281,21 @@ class StickerDeliveryTest {
         val sticker = (store.import(PNG.inputStream()) as ImportResult.Saved).sticker
         val cacheDir = File(scratch, "stickers").apply { mkdirs() }
         val cached = File(cacheDir, "${sticker.stem}-orig-16-0-sq512.webp").apply { writeBytes(byteArrayOf(1, 2, 3)) }
-        val other = File(cacheDir, "other-orig-16-0-sq512.webp").apply { writeBytes(byteArrayOf(4, 5, 6)) }
+        val current = File(cacheDir, "${sticker.stem}-orig-16-${sticker.original.file.lastModified()}-sq512a.webp")
+        current.writeBytes(byteArrayOf(1, 2, 3))
+        assertEquals(current, store.cachedDelivery(sticker, DeliveryVariant.SquareWebp512))
+        val other = File(cacheDir, "${sticker.stem}-copy-orig-16-0-sq512a.webp").apply { writeBytes(byteArrayOf(4, 5, 6)) }
 
         val zip = tmp.newFile("backup.zip")
         zip.outputStream().use { store.export(it) }
-        val names = buildList {
-            ZipInputStream(zip.inputStream()).use { zis ->
-                while (true) {
-                    val entry = zis.nextEntry ?: break
-                    add(entry.name)
-                }
-            }
+        val names = ZipInputStream(zip.inputStream()).use { zis ->
+            generateSequence { zis.nextEntry }.map { it.name }.toList()
         }
         assertEquals(listOf(sticker.original.file.name), names)
 
         store.clearLook(sticker)
         assertFalse(cached.exists())
+        assertFalse(current.exists())
         assertTrue(other.exists())
 
         cached.writeBytes(byteArrayOf(1, 2, 3))
@@ -313,11 +311,10 @@ class StickerDeliveryTest {
             "VP8X".toByteArray().copyInto(this, 12)
             this[20] = flags.toByte()
         }
-
-    companion object {
-        private val PNG = byteArrayOf(
-            0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
-            1, 2, 3, 4, 5, 6, 7, 8,
-        )
-    }
 }
+
+internal val PNG: ByteArray
+    get() = byteArrayOf(
+        0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        1, 2, 3, 4, 5, 6, 7, 8,
+    )

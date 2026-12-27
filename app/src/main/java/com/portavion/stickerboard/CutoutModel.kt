@@ -196,10 +196,10 @@ internal fun refineMatte(
         luma[i] = (77 * r + 150 * g + 29 * b) * invLuma
     }
 
-    val iSub = if (width == sw && height == sh) luma else downsampleBilinear(luma, width, height, sw, sh)
+    val iSub = if (width == sw && height == sh) luma else resampleBilinear(luma, width, height, sw, sh)
     val pSub = FloatArray(sn) { i -> mask[i].coerceIn(0f, 1f) }
     val alpha = fastGuidedFilterFromSub(luma, iSub, pSub, width, height, sw, sh, radiusSub = 3, eps = 2e-4f)
-    val upMask = if (width == sw && height == sh) pSub else upsampleBilinear(pSub, sw, sh, width, height)
+    val upMask = if (width == sw && height == sh) pSub else resampleBilinear(pSub, sw, sh, width, height)
 
     val lo = 0.14f
     val invSpan = 1f / (0.80f - lo)
@@ -265,7 +265,6 @@ internal fun refineMatte(
     boxFilter(fgB, dsw, dsh, 2, scratch)
 
     val out = IntArray(n)
-    var anyVisible = false
     for (y in 0 until height) {
         val row = y * width
         val sRow = (y / 2).coerceAtMost(dsh - 1) * dsw
@@ -274,7 +273,6 @@ internal fun refineMatte(
             val a = alpha[i]
             val aByte = (a * 255f + 0.5f).toInt().coerceIn(0, 255)
             if (aByte == 0) continue
-            anyVisible = true
             val p = argb[i]
             if (aByte >= 235) {
                 out[i] = (aByte shl 24) or (p and 0x00FFFFFF)
@@ -298,12 +296,8 @@ internal fun refineMatte(
             out[i] = (aByte shl 24) or (nr shl 16) or (ng shl 8) or nb
         }
     }
-    if (!anyVisible) return null
     return Raster(width, height, out)
 }
-
-private fun downsampleBilinear(src: FloatArray, sw: Int, sh: Int, dw: Int, dh: Int): FloatArray =
-    upsampleBilinear(src, sw, sh, dw, dh)
 
 private fun fastGuidedFilterFromSub(
     guide: FloatArray,
@@ -337,15 +331,15 @@ private fun fastGuidedFilterFromSub(
     }
     boxFilter(a, sw, sh, radiusSub, scratch)
     boxFilter(b, sw, sh, radiusSub, scratch)
-    val result = if (w == sw && h == sh) a else upsampleBilinear(a, sw, sh, w, h)
-    val upB = if (w == sw && h == sh) b else upsampleBilinear(b, sw, sh, w, h)
+    val result = if (w == sw && h == sh) a else resampleBilinear(a, sw, sh, w, h)
+    val upB = if (w == sw && h == sh) b else resampleBilinear(b, sw, sh, w, h)
     for (idx in result.indices) {
         result[idx] = (result[idx] * guide[idx] + upB[idx]).coerceIn(0f, 1f)
     }
     return result
 }
 
-private fun upsampleBilinear(src: FloatArray, sw: Int, sh: Int, dw: Int, dh: Int): FloatArray {
+private fun resampleBilinear(src: FloatArray, sw: Int, sh: Int, dw: Int, dh: Int): FloatArray {
     val dst = FloatArray(dw * dh)
     val scaleX = if (dw > 1) (sw - 1).toFloat() / (dw - 1) else 0f
     val scaleY = if (dh > 1) (sh - 1).toFloat() / (dh - 1) else 0f

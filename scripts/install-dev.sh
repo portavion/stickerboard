@@ -71,44 +71,56 @@ fi
 echo "Installing $pkg onto $serial..."
 (cd "$root" && ANDROID_SERIAL="$serial" ./gradlew installDebug -Pdev)
 
-existing="$("$adb_bin" -s "$serial" shell "run-as $pkg sh -c 'ls files/stickers 2>/dev/null | grep -E \"\\.(png|webp|gif|jpe?g)$\" | wc -l'" | tr -d '[:space:]')"
-existing="${existing:-0}"
+existing="$("$adb_bin" -s "$serial" shell "run-as $pkg sh -c 'ls files/stickers 2>/dev/null | grep -Ei \"\\.(png|webp|gif|jpe?g)$\" | wc -l'" | tr -d '[:space:]')"
+if [[ ! $existing =~ ^[0-9]+$ ]]; then
+  echo "Could not count existing stickers in $pkg" >&2
+  exit 1
+fi
 
 if [[ "$reset" -eq 1 || "$existing" -eq 0 ]]; then
   stage="$(mktemp -d)"
-  tar_file="$(mktemp "${TMPDIR:-/tmp}/sb-dev-seed.XXXXXX.tar")"
+  tar_file="$stage/seed.tar"
   cleanup() {
-    rm -rf "$stage" "$tar_file"
+    rm -rf "$stage"
     "$adb_bin" -s "$serial" shell "rm -f /data/local/tmp/sb-dev-seed.tar" >/dev/null 2>&1 || true
   }
   trap cleanup EXIT
 
-  if [[ -f "$source_path" && "$source_path" == *.zip ]]; then
-    unzip -q "$source_path" -d "$stage"
-  elif [[ -d "$source_path" ]]; then
-    shopt -s nullglob nocaseglob
-    for f in "$source_path"/*.png "$source_path"/*.webp "$source_path"/*.gif "$source_path"/*.jpg "$source_path"/*.jpeg; do
-      cp "$f" "$stage/"
-    done
-    if [[ -d "$source_path/looks" ]]; then
-      mkdir -p "$stage/looks"
-      for f in "$source_path/looks"/*.png; do
-        cp "$f" "$stage/looks/"
-      done
-    fi
-    shopt -u nullglob nocaseglob
-  else
+  images="$source_path"
+  if [[ -f "$source_path" && "$source_path" == *.[zZ][iI][pP] ]]; then
+    unzip -q "$source_path" -d "$stage/backup"
+    images="$stage/backup"
+  elif [[ ! -d "$source_path" ]]; then
     echo "Source must be a directory of images or a .zip backup: $source_path" >&2
     exit 1
   fi
 
-  count="$(find "$stage" -maxdepth 1 -type f | wc -l | tr -d '[:space:]')"
+  shopt -s nullglob nocaseglob
+  mkdir "$stage/stickers"
+  count=0
+  for f in "$images"/*.{png,webp,gif,jpg,jpeg}; do
+    [[ -f $f && ! -L $f ]] || continue
+    case "$(file -b --mime-type "$f")" in
+      image/png|image/webp|image/gif|image/jpeg)
+        cp -p "$f" "$stage/stickers/"
+        count=$((count + 1))
+        ;;
+    esac
+  done
   if [[ "$count" -eq 0 ]]; then
     echo "No sticker files found in $source_path" >&2
     exit 1
   fi
 
-  COPYFILE_DISABLE=1 tar --format=ustar -C "$stage" -cf "$tar_file" .
+  if [[ -d "$images/looks" && ! -L "$images/looks" ]]; then
+    mkdir "$stage/stickers/looks"
+    for f in "$images"/looks/*.{png,webp,fx}; do
+      [[ -f $f && ! -L $f ]] || continue
+      cp -p "$f" "$stage/stickers/looks/"
+    done
+  fi
+
+  COPYFILE_DISABLE=1 tar --format=ustar -C "$stage/stickers" -cf "$tar_file" .
   "$adb_bin" -s "$serial" push "$tar_file" /data/local/tmp/sb-dev-seed.tar >/dev/null
   if [[ "$reset" -eq 1 ]]; then
     "$adb_bin" -s "$serial" shell "run-as $pkg sh -c 'rm -rf files/stickers cache/stickers && mkdir -p files/stickers'"

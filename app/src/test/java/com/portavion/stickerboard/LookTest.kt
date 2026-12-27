@@ -82,7 +82,7 @@ class LookTest {
     }
 
     @Test
-    fun lookAllContainsEveryLookAfterAccessingDieCutFirst() {
+    fun availableLooksListCutoutBeforeDieCut() {
         assertEquals(listOf(Look.Cutout, Look.DieCut), Look.all)
     }
 
@@ -121,7 +121,7 @@ class LookTest {
             ),
         )
         QuarterTurn.entries.forEach { turn ->
-            val out = Look.DieCut.render(cut, turn)
+            val out = Look.DieCut.render(cut.rotate(turn))
             val at = out.argb.indexOf(corner)
             assertEquals("$turn", expected[turn], Placed(out.width, out.height, at % out.width, at / out.width))
             val top = out.argb[out.index(out.width / 2, 0)]
@@ -133,7 +133,7 @@ class LookTest {
     }
 
     @Test
-    fun dieCutMatchesBruteForceEuclideanDistanceTransform() {
+    fun dieCutAddsWhiteBorderAboveTheOpaqueSubject() {
         val cut = Raster.filled(48, 36, 0x00000000)
             .withRect(10, 8, 22, 24, 0xFFDD3344.toInt())
             .withRect(26, 14, 38, 28, 0x8022AA44.toInt())
@@ -145,6 +145,32 @@ class LookTest {
         val ox = firstOpaque % out.width
         val oy = firstOpaque / out.width
         assertTrue("White border directly above subject", out.argb[out.index(ox + 4, (oy - r / 2).coerceAtLeast(0))] == 0xFFFFFFFF.toInt())
+    }
+
+    @Test
+    fun whiteOverTranslucentWhiteStaysWhiteOnTheDieCutEdge() {
+        val body = 0xFFFF0000.toInt()
+        val cut = Raster.filled(2, 7, 0)
+            .withRect(0, 6, 1, 7, body)
+            .withRect(1, 0, 2, 1, 0x0BFFFFFF)
+        val out = Look.DieCut.render(cut)
+        val edge = out.argb.indexOf(body) - 6 * out.width + 1
+        assertEquals(0x70FFFFFF, out.argb[edge])
+    }
+
+    @Test
+    fun squaredDistancesMatchTheNearestOpaquePixelAcrossStripBoundaries() {
+        val w = 37
+        val h = 11
+        val pixels = IntArray(w * h)
+        val points = listOf(0 to 4, 9 to 8, 31 to 1, 36 to 9)
+        for ((x, y) in points) pixels[y * w + x] = 0x80000000.toInt()
+        pixels[5 * w + 19] = 0x7FFFFFFF
+        val distances = squaredEuclideanDistanceTransform(pixels, w, h)
+        for (y in 0 until h) for (x in 0 until w) {
+            val expected = points.minOf { (px, py) -> (x - px) * (x - px) + (y - py) * (y - py) }
+            assertEquals("at ($x,$y)", expected, distances[y * w + x])
+        }
     }
 
     private data class Placed(val width: Int, val height: Int, val cornerX: Int, val cornerY: Int)

@@ -3,12 +3,14 @@ package com.portavion.stickerboard
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.ImageDecoder
 import android.graphics.drawable.AnimatedImageDrawable
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.SdkSuppress
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.nio.ByteBuffer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -44,7 +46,13 @@ class GifViewerTest {
     @Test
     @SdkSuppress(minSdkVersion = 28)
     fun multiFrameGifDecodesToAnEndlessAnimation() {
-        val drawable = decodeAnimated(gifBytes(64, 48))
+        val bytes = gifBytes(64, 48)
+        assertEquals("NETSCAPE2.0", String(bytes, 22, 11))
+        bytes[35] = 2
+        val source = ImageDecoder.createSource(ByteBuffer.wrap(bytes))
+        val original = ImageDecoder.decodeDrawable(source) as AnimatedImageDrawable
+        assertTrue(original.repeatCount > 0)
+        val drawable = decodeAnimated(bytes)
 
         assertEquals(AnimatedImageDrawable.REPEAT_INFINITE, drawable.repeatCount)
         assertEquals(64 to 48, drawable.intrinsicWidth to drawable.intrinsicHeight)
