@@ -39,13 +39,26 @@ test("ABC skips sending and replay restores the library", () => {
   assert.deepEqual(reduce(typing, { type: "replay" }), initial);
 });
 test("loose stickers peel and reapply independently", () => {
-  const toggle = { type: "toggleLoose", id: "duck" } as const;
-  const done = { type: "settledLoose", id: "duck" } as const;
-  assert.equal(play(toggle, toggle).loose.duck.kind, "peeling");
-  assert.equal(play(toggle, done, done).loose.duck.kind, "empty");
-  assert.equal(play(toggle, done, toggle).loose.duck.kind, "applying");
-  assert.deepEqual(
-    play(toggle, { type: "abc" }, done, toggle, done),
-    play({ type: "abc" }),
-  );
+  for (const id of ["corgi", "duck", "croissant"] as const) {
+    const toggle = { type: "toggleLoose", id } as const;
+    const done = { type: "settledLoose", id } as const;
+    const peeling = play(toggle);
+    assert.deepEqual(peeling.loose, {
+      ...initial.loose,
+      [id]: { kind: "peeling" },
+    });
+    assert.equal(reduce(peeling, toggle), peeling);
+    const empty = reduce(reduce(peeling, { type: "abc" }), done);
+    assert.deepEqual(empty.loose, {
+      ...initial.loose,
+      [id]: { kind: "empty" },
+    });
+    assert.equal(reduce(empty, done), empty);
+    const applying = reduce(empty, toggle);
+    assert.deepEqual(applying.loose, {
+      ...initial.loose,
+      [id]: { kind: "applying" },
+    });
+    assert.deepEqual(reduce(applying, done), play({ type: "abc" }));
+  }
 });

@@ -23,11 +23,7 @@ export type Chat =
   | { kind: "typing"; sticker: Sticker | null }
   | { kind: "removing"; sticker: Sticker };
 
-export type Loose =
-  | { kind: "stuck" }
-  | { kind: "peeling" }
-  | { kind: "empty" }
-  | { kind: "applying" };
+export type Loose = { kind: "stuck" | "peeling" | "empty" | "applying" };
 
 export type Scene = {
   chat: Chat;
