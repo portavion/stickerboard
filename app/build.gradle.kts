@@ -1,3 +1,4 @@
+import com.android.build.api.artifact.SingleArtifact
 import java.util.Properties
 
 plugins {
@@ -106,6 +107,16 @@ android {
                 it.inputs.files("../docs/privacy/index.html", "../docs/privacy/play-data-safety.md")
                     .withPathSensitivity(PathSensitivity.RELATIVE)
             }
+        }
+    }
+}
+
+androidComponents.onVariants { variant ->
+    val manifest = variant.artifacts.get(SingleArtifact.MERGED_MANIFEST)
+    variant.hostTests.values.forEach { hostTest ->
+        hostTest.configureTestTask { test ->
+            test.inputs.file(manifest).withPathSensitivity(PathSensitivity.RELATIVE)
+            test.jvmArgumentProviders.add { listOf("-Dprivacy.manifest=${manifest.get().asFile}") }
         }
     }
 }
