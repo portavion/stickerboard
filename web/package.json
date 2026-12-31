@@ -10,8 +10,8 @@
   },
   "dependencies": {
     "@astrojs/solid-js": "^7.1.6",
-    "astro": "^7.5.3",
-    "motion": "^15.0.3",
+    "astro": "^7.5.5",
+    "motion": "^15.0.4",
     "solid-js": "^1.9.21"
   },
   "devDependencies": {
@@ -20,5 +20,10 @@
     "prettier": "^3.10.3",
     "typescript": "^6.0.3",
     "wrangler": "^4.177.0"
+  },
+  "pnpm": {
+    "overrides": {
+      "ws": ">=8.23.4"
+    }
   }
 }
