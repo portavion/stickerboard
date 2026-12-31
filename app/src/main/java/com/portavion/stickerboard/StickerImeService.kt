@@ -6,6 +6,7 @@ import android.animation.StateListAnimator
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Color
@@ -23,7 +24,9 @@ import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
@@ -45,14 +48,125 @@ import androidx.core.view.inputmethod.EditorInfoCompat
 import androidx.core.view.inputmethod.InputConnectionCompat
 import androidx.core.view.inputmethod.InputContentInfoCompat
 import androidx.recyclerview.widget.GridLayoutManager
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.PagerSnapHelper
 import androidx.recyclerview.widget.RecyclerView
 import java.io.File
 import java.util.concurrent.Executors
+import kotlin.math.abs
 import kotlin.math.max
 
+internal enum class DragAxis { None, Horizontal, Vertical }
+
+internal fun resolveDragAxis(current: DragAxis, dx: Float, dy: Float, touchSlop: Float): DragAxis {
+    if (current != DragAxis.None) return current
+    val absX = abs(dx)
+    val absY = abs(dy)
+    return when {
+        absX > touchSlop && absX > absY -> DragAxis.Horizontal
+        absY > touchSlop && absY >= absX -> DragAxis.Vertical
+        else -> DragAxis.None
+    }
+}
+
+/** Horizontal category pager that yields to vertical drags so inner sticker grids scroll cleanly. */
+internal class ShelfPager(context: Context) : RecyclerView(context) {
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+    private var activePointerId = MotionEvent.INVALID_POINTER_ID
+    private var downX = 0f
+    private var downY = 0f
+    private var dragAxis = DragAxis.None
+
+    override fun onInterceptTouchEvent(e: MotionEvent): Boolean {
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                activePointerId = e.getPointerId(0)
+                downX = e.x
+                downY = e.y
+                dragAxis = DragAxis.None
+                return super.onInterceptTouchEvent(e)
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                val index = e.actionIndex
+                activePointerId = e.getPointerId(index)
+                downX = e.getX(index)
+                downY = e.getY(index)
+                dragAxis = DragAxis.None
+                return super.onInterceptTouchEvent(e)
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (scrollState == SCROLL_STATE_DRAGGING) return super.onInterceptTouchEvent(e)
+                val index = e.findPointerIndex(activePointerId)
+                if (index < 0) return false
+                dragAxis = resolveDragAxis(dragAxis, e.getX(index) - downX, e.getY(index) - downY, touchSlop)
+                return if (dragAxis == DragAxis.Horizontal) super.onInterceptTouchEvent(e) else false
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                onSecondaryPointerUp(e)
+                return super.onInterceptTouchEvent(e)
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                resetTouch()
+                return super.onInterceptTouchEvent(e)
+            }
+            else -> return super.onInterceptTouchEvent(e)
+        }
+    }
+
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                activePointerId = e.getPointerId(0)
+                downX = e.x
+                downY = e.y
+                dragAxis = DragAxis.None
+                return super.onTouchEvent(e)
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                val index = e.actionIndex
+                activePointerId = e.getPointerId(index)
+                downX = e.getX(index)
+                downY = e.getY(index)
+                dragAxis = DragAxis.None
+                return super.onTouchEvent(e)
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (scrollState == SCROLL_STATE_DRAGGING) return super.onTouchEvent(e)
+                val index = e.findPointerIndex(activePointerId)
+                if (index < 0) return true
+                dragAxis = resolveDragAxis(dragAxis, e.getX(index) - downX, e.getY(index) - downY, touchSlop)
+                return if (dragAxis == DragAxis.Horizontal) super.onTouchEvent(e) else true
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                onSecondaryPointerUp(e)
+                return super.onTouchEvent(e)
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                resetTouch()
+                return super.onTouchEvent(e)
+            }
+            else -> return super.onTouchEvent(e)
+        }
+    }
+
+    private fun onSecondaryPointerUp(e: MotionEvent) {
+        val index = e.actionIndex
+        if (e.getPointerId(index) != activePointerId) return
+        val nextIndex = if (index == 0) 1 else 0
+        activePointerId = e.getPointerId(nextIndex)
+        downX = e.getX(nextIndex)
+        downY = e.getY(nextIndex)
+    }
+
+    private fun resetTouch() {
+        dragAxis = DragAxis.None
+        activePointerId = MotionEvent.INVALID_POINTER_ID
+    }
+}
+
 /**
- * The sticker keyboard: Favourites, Recents and Library tabs over a scrolling grid of the
- * selected shelf, plus hybrid send-time FX (quick FX chip strip + long-press live preview sheet).
+ * The sticker keyboard: Favourites, Recents and Library tabs over swipeable shelf grids,
+ * plus hybrid send-time FX (quick FX chip strip + long-press live preview sheet).
  * Tapping a sticker sends it, then hands control back to the previous keyboard.
  */
 class StickerImeService : InputMethodService() {
@@ -63,18 +177,18 @@ class StickerImeService : InputMethodService() {
     private val main = Handler(Looper.getMainLooper())
     private val deliveryExecutor = Executors.newSingleThreadExecutor()
     private val fxBaker = FxBaker()
-    private var grid = GridAdapter()
+    private var pagerAdapter = ShelfPagerAdapter()
     private var sending = false
     private var inputGeneration = 0
-    private var list: RecyclerView? = null
+    private var pager: ShelfPager? = null
+    private var pagerLayoutManager: LinearLayoutManager? = null
+    private var pagerSnapHelper: PagerSnapHelper? = null
+    private var programmaticTarget: Shelf? = null
     private val tabs = mutableMapOf<Shelf, ImageView>()
     private var shelves: Shelves<Sticker> = Shelves.empty()
     // Null until the first start picks a default, then the shelf the user last picked.
     private var shelf: Shelf? = null
-    private var empty: View? = null
-    private var emptyTitle: TextView? = null
-    private var emptyBody: TextView? = null
-    private var openApp: View? = null
+    private var libraryEmpty: View? = null
 
     private var fxToggle: TextView? = null
     private var fxStrip: HorizontalScrollView? = null
@@ -99,7 +213,8 @@ class StickerImeService : InputMethodService() {
 
     override fun onCreateInputView(): View {
         // A fresh adapter per view: a shared one keeps every discarded RecyclerView alive.
-        grid = GridAdapter()
+        pagerAdapter = ShelfPagerAdapter()
+        programmaticTarget = null
         val ink = getColor(R.color.sb_ink)
         val container = FrameLayout(this).apply {
             setBackgroundColor(getColor(R.color.sb_keyboard))
@@ -139,7 +254,7 @@ class StickerImeService : InputMethodService() {
                 contentDescription = getString(label)
                 scaleType = ImageView.ScaleType.FIT_CENTER
                 setPadding(dp(13), dp(6), dp(13), dp(6))
-                setOnClickListener { show(target) }
+                setOnClickListener { show(target, smooth = true) }
             }
             tabs[target] = tab
             bar.addView(
@@ -209,72 +324,65 @@ class StickerImeService : InputMethodService() {
         root.addView(armedBanner, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
         val body = FrameLayout(this)
-        body.addView(
-            RecyclerView(this).apply {
-                list = this
-                adapter = grid
-                layoutManager = GridLayoutManager(context, MIN_COLUMNS)
-                setPadding(dp(7), dp(4), dp(7), dp(8))
-                clipToPadding = false
-            },
-            FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT)
-        )
-        empty = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setPadding(dp(40), 0, dp(40), dp(12))
-            visibility = View.GONE
-            addView(
-                TextView(context).apply {
-                    emptyTitle = this
-                    setTextColor(ink)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-                    typeface = Typeface.create(
-                        ResourcesCompat.getFont(context, R.font.bricolage_grotesque),
-                        Typeface.BOLD
-                    )
-                    gravity = Gravity.CENTER
-                }
-            )
-            addView(
-                TextView(context).apply {
-                    emptyBody = this
-                    setTextColor(getColor(R.color.sb_muted))
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                    gravity = Gravity.CENTER
-                },
-                LinearLayout.LayoutParams(
-                    WRAP_CONTENT,
-                    WRAP_CONTENT
-                ).apply { topMargin = dp(8) }
-            )
-            val onAccent = getColor(R.color.sb_on_accent)
-            addView(
-                TextView(context).apply {
-                    openApp = this
-                    setText(R.string.kb_open_app)
-                    setTextColor(onAccent)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                    gravity = Gravity.CENTER_VERTICAL
-                    setCompoundDrawablesRelative(
-                        icon(R.drawable.ic_pv_open_in_new, onAccent), null, null, null
-                    )
-                    compoundDrawablePadding = dp(6)
-                    setPadding(dp(16), 0, dp(16), 0)
-                    background = pill(getColor(R.color.sb_accent), onAccent)
-                    setOnClickListener {
-                        startActivity(
-                            Intent(context, MainActivity::class.java)
-                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        )
+        val lm = LinearLayoutManager(this, RecyclerView.HORIZONTAL, false)
+        val snap = PagerSnapHelper()
+        pagerLayoutManager = lm
+        pagerSnapHelper = snap
+        val shelfPager = ShelfPager(this).apply {
+            pager = this
+            layoutManager = lm
+            adapter = pagerAdapter
+            itemAnimator = null
+            setItemViewCacheSize(Shelf.entries.size)
+            snap.attachToRecyclerView(this)
+            addOnScrollListener(object : RecyclerView.OnScrollListener() {
+                override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
+                    when (newState) {
+                        RecyclerView.SCROLL_STATE_DRAGGING -> programmaticTarget = null
+                        RecyclerView.SCROLL_STATE_IDLE -> {
+                            programmaticTarget = null
+                            syncShelfFromPager()
+                        }
                     }
-                },
-                LinearLayout.LayoutParams(WRAP_CONTENT, dp(38))
-                    .apply { topMargin = dp(14) }
-            )
+                }
+
+                override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
+                    if (dx == 0 || programmaticTarget != null) return
+                    syncShelfFromPager()
+                }
+            })
         }
-        body.addView(empty, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        body.addView(shelfPager, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+
+        val (emptyRoot, emptyTitleView, emptyBodyView) = createEmptyState(this)
+        emptyTitleView.setText(R.string.kb_empty_title)
+        emptyBodyView.setText(R.string.kb_empty_body)
+        val onAccent = getColor(R.color.sb_on_accent)
+        emptyRoot.addView(
+            TextView(this).apply {
+                setText(R.string.kb_open_app)
+                setTextColor(onAccent)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                gravity = Gravity.CENTER_VERTICAL
+                setCompoundDrawablesRelative(
+                    icon(R.drawable.ic_pv_open_in_new, onAccent), null, null, null
+                )
+                compoundDrawablePadding = dp(6)
+                setPadding(dp(16), 0, dp(16), 0)
+                background = pill(getColor(R.color.sb_accent), onAccent)
+                setOnClickListener {
+                    startActivity(
+                        Intent(context, MainActivity::class.java)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                }
+            },
+            LinearLayout.LayoutParams(WRAP_CONTENT, dp(38))
+                .apply { topMargin = dp(14) }
+        )
+        libraryEmpty = emptyRoot
+        body.addView(emptyRoot, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         root.addView(body, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
 
         container.addView(root, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
@@ -447,42 +555,98 @@ class StickerImeService : InputMethodService() {
         fxStripOpen = false
         val metrics = resources.displayMetrics
         val columns = max(MIN_COLUMNS, (metrics.widthPixels / metrics.density / CELL_DP).toInt())
-        (list?.layoutManager as? GridLayoutManager)?.spanCount = columns
         shelves = ranks.shelves(store)
         entitlements = fxStore.read()
         if (!entitlements.isUnlocked(lastFx)) lastFx = StickerFx.Hellfire
         val tabVisibility = if (shelves.libraryEmpty) View.GONE else View.VISIBLE
         tabs.values.forEach { it.visibility = tabVisibility }
         fxToggle?.visibility = tabVisibility
+        pager?.visibility = if (shelves.libraryEmpty) View.GONE else View.VISIBLE
+        libraryEmpty?.visibility = if (shelves.libraryEmpty) View.VISIBLE else View.GONE
+        pagerAdapter.update(shelves, columns, armedFx)
         syncFxUi()
         show(
-            shelf ?: if (shelves.recents.isEmpty()) Shelf.Library else Shelf.Recents
+            shelf ?: if (shelves.recents.isEmpty()) Shelf.Library else Shelf.Recents,
+            smooth = false,
         )
     }
 
-    private fun show(next: Shelf) {
+    private fun show(next: Shelf, smooth: Boolean) {
+        val changed = shelf != next
         shelf = next
+        updateTabs(next)
+        if (shelves.libraryEmpty) return
+        val pagerView = pager ?: return
+        val lm = pagerLayoutManager ?: return
+        if (smooth) {
+            if (!changed) {
+                pagerAdapter.scrollShelfToTop(next)
+                return
+            }
+            programmaticTarget = next
+            pagerView.smoothScrollToPosition(next.ordinal)
+        } else {
+            programmaticTarget = null
+            pagerView.stopScroll()
+            lm.scrollToPositionWithOffset(next.ordinal, 0)
+        }
+    }
+
+    private fun syncShelfFromPager() {
+        val lm = pagerLayoutManager ?: return
+        val snapView = pagerSnapHelper?.findSnapView(lm) ?: return
+        val snapped = Shelf.entries.getOrNull(lm.getPosition(snapView)) ?: return
+        if (snapped != shelf) {
+            shelf = snapped
+            updateTabs(snapped)
+        }
+    }
+
+    private fun updateTabs(active: Shelf) {
         val ink = getColor(R.color.sb_ink)
         for ((target, tab) in tabs) {
-            val on = target == next
+            val on = target == active
             tab.isSelected = on
             tab.background = pill(if (on) ink else Color.TRANSPARENT, ink)
             tab.imageTintList =
                 ColorStateList.valueOf(getColor(if (on) R.color.sb_bg else R.color.sb_muted))
         }
-        val stickers = shelves[next].map { it.item }
-        grid.replace(stickers)
-        list?.scrollToPosition(0)
-        list?.visibility = if (stickers.isEmpty()) View.GONE else View.VISIBLE
-        empty?.visibility = if (stickers.isEmpty()) View.VISIBLE else View.GONE
-        val (title, body) = when {
-            shelves.libraryEmpty -> R.string.kb_empty_title to R.string.kb_empty_body
-            next == Shelf.Favourites -> R.string.ime_no_favourites to R.string.kb_no_favourites_body
-            else -> R.string.ime_no_recents to R.string.kb_no_recents_body
+    }
+
+    private fun createEmptyState(context: Context): Triple<LinearLayout, TextView, TextView> {
+        lateinit var title: TextView
+        lateinit var body: TextView
+        val container = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(40), 0, dp(40), dp(12))
+            visibility = View.GONE
+            addView(
+                TextView(context).apply {
+                    title = this
+                    setTextColor(getColor(R.color.sb_ink))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+                    typeface = Typeface.create(
+                        ResourcesCompat.getFont(context, R.font.bricolage_grotesque),
+                        Typeface.BOLD
+                    )
+                    gravity = Gravity.CENTER
+                }
+            )
+            addView(
+                TextView(context).apply {
+                    body = this
+                    setTextColor(getColor(R.color.sb_muted))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                    gravity = Gravity.CENTER
+                },
+                LinearLayout.LayoutParams(
+                    WRAP_CONTENT,
+                    WRAP_CONTENT
+                ).apply { topMargin = dp(8) }
+            )
         }
-        emptyTitle?.setText(title)
-        emptyBody?.setText(body)
-        openApp?.visibility = if (shelves.libraryEmpty) View.VISIBLE else View.GONE
+        return Triple(container, title, body)
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
@@ -526,7 +690,7 @@ class StickerImeService : InputMethodService() {
         if (isArmed) {
             armedText?.text = getString(R.string.kb_fx_armed, armedFx.badge, getString(armedFx.labelRes))
         }
-        grid.setArmedFx(armedFx)
+        pagerAdapter.setArmedFx(armedFx)
     }
 
     private fun populateFxChips(row: LinearLayout, selected: StickerFx, onPick: (StickerFx) -> Unit) {
@@ -922,14 +1086,97 @@ class StickerImeService : InputMethodService() {
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
+    private class PageHolder(
+        view: View,
+        val list: RecyclerView,
+        val layoutManager: GridLayoutManager,
+        val empty: View,
+        val emptyTitle: TextView,
+        val emptyBody: TextView,
+    ) : RecyclerView.ViewHolder(view)
+
+    private inner class ShelfPagerAdapter : RecyclerView.Adapter<PageHolder>() {
+        private val sharedPool = RecyclerView.RecycledViewPool()
+        private val adapters = Shelf.entries.associateWith { GridAdapter() }
+        private val grids = mutableMapOf<Shelf, RecyclerView>()
+        private var columns = MIN_COLUMNS
+
+        fun update(nextShelves: Shelves<Sticker>, nextColumns: Int, fx: StickerFx) {
+            columns = nextColumns
+            for (target in Shelf.entries) {
+                adapters.getValue(target).replace(nextShelves[target].map { it.item }, fx)
+            }
+            notifyDataSetChanged()
+            grids.values.forEach { it.scrollToPosition(0) }
+        }
+
+        fun setArmedFx(fx: StickerFx) {
+            adapters.values.forEach { it.setArmedFx(fx) }
+        }
+
+        fun scrollShelfToTop(target: Shelf) {
+            grids[target]?.scrollToPosition(0)
+        }
+
+        override fun getItemCount() = Shelf.entries.size
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): PageHolder {
+            val page = FrameLayout(parent.context).apply {
+                layoutParams = RecyclerView.LayoutParams(MATCH_PARENT, MATCH_PARENT)
+            }
+            val layoutManager = GridLayoutManager(parent.context, columns)
+            val gridList = RecyclerView(parent.context).apply {
+                this.layoutManager = layoutManager
+                setRecycledViewPool(sharedPool)
+                setPadding(dp(7), dp(4), dp(7), dp(8))
+                clipToPadding = false
+            }
+            page.addView(gridList, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+
+            val (emptyView, titleView, bodyView) = createEmptyState(parent.context)
+            page.addView(emptyView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+
+            return PageHolder(page, gridList, layoutManager, emptyView, titleView, bodyView)
+        }
+
+        override fun onBindViewHolder(holder: PageHolder, position: Int) {
+            val target = Shelf.entries[position]
+            val adapter = adapters.getValue(target)
+            holder.layoutManager.spanCount = columns
+            if (holder.list.adapter !== adapter) {
+                holder.list.adapter = adapter
+            }
+            grids.entries.removeAll { it.value === holder.list }
+            grids[target] = holder.list
+
+            val isEmpty = adapter.itemCount == 0
+            holder.list.visibility = if (isEmpty) View.GONE else View.VISIBLE
+            holder.empty.visibility = if (isEmpty) View.VISIBLE else View.GONE
+            if (isEmpty) {
+                val (title, body) = when (target) {
+                    Shelf.Favourites -> R.string.ime_no_favourites to R.string.kb_no_favourites_body
+                    Shelf.Recents -> R.string.ime_no_recents to R.string.kb_no_recents_body
+                    Shelf.Library -> R.string.kb_empty_title to R.string.kb_empty_body
+                }
+                holder.emptyTitle.setText(title)
+                holder.emptyBody.setText(body)
+            }
+        }
+
+        override fun onViewRecycled(holder: PageHolder) {
+            grids.entries.removeAll { it.value === holder.list }
+        }
+    }
+
     private class Holder(view: View, val image: ImageView, val fxBadge: TextView) : RecyclerView.ViewHolder(view)
 
     private inner class GridAdapter : RecyclerView.Adapter<Holder>() {
         private var stickers: List<Sticker> = emptyList()
         private var currentArmedFx: StickerFx = StickerFx.None
 
-        fun replace(next: List<Sticker>) {
+        fun replace(next: List<Sticker>, fx: StickerFx) {
             stickers = next
+            currentArmedFx = fx
             notifyDataSetChanged()
         }
 
